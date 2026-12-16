@@ -52,6 +52,7 @@ class MainActivity : FragmentActivity() {
     private var relays by mutableStateOf<List<RelayNodeEntity>>(emptyList())
     private var alwaysHideIp by mutableStateOf(false)
     private var antiLookEnabled by mutableStateOf(true)
+    private var slitMaskEnabled by mutableStateOf(true)
     private var myPeerId by mutableStateOf("")
     private var selectedTheme by mutableStateOf(AppThemeOption.STEALTH_EMERALD)
 
@@ -139,6 +140,11 @@ class MainActivity : FragmentActivity() {
                                 core = core,
                                 contact = contact,
                                 antiLookEnabled = antiLookEnabled,
+                                slitMaskEnabled = slitMaskEnabled,
+                                onToggleSlitMask = { enabled ->
+                                    slitMaskEnabled = enabled
+                                    db?.setSetting("slit_mask_enabled", enabled.toString())
+                                },
                                 onRatchetUpdated = { peerId, newJson ->
                                     db?.updateRatchetState(peerId, newJson)
                                 },
@@ -246,6 +252,7 @@ class MainActivity : FragmentActivity() {
         core.setAlwaysHideIp(hideIp)
 
         antiLookEnabled = opened.getSetting("anti_look_enabled", "true").toBoolean()
+        slitMaskEnabled = opened.getSetting("slit_mask_enabled", "true").toBoolean()
 
         selectedTheme = AppThemeOption.fromId(
             opened.getSetting("app_theme", AppThemeOption.STEALTH_EMERALD.id)

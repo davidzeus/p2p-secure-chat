@@ -42,6 +42,7 @@ import uniffi.p2p_secure_chat_core.VolatileMessageView
 fun AntiCameraSlitMessage(
     message: VolatileMessageView,
     safetyCode6: String,
+    slitMaskEnabled: Boolean = true,
     onPauseTimer: () -> Unit,
     onResumeTimer: () -> Unit,
     modifier: Modifier = Modifier
@@ -140,42 +141,44 @@ fun AntiCameraSlitMessage(
                         )
                     }
 
-                    Canvas(modifier = Modifier.matchParentSize()) {
-                        val w = size.width
-                        val h = size.height
-                        if (!isHolding || fingerY < 0f) {
-                            drawRect(color = maskColor)
-                        } else {
-                            val topSlit = (fingerY - slitHalfHeightPx).coerceIn(0f, h)
-                            val bottomSlit = (fingerY + slitHalfHeightPx).coerceIn(0f, h)
-                            if (topSlit > 0f) {
-                                clipRect(left = 0f, top = 0f, right = w, bottom = topSlit) {
-                                    drawRect(color = maskColor)
+                    if (slitMaskEnabled) {
+                        Canvas(modifier = Modifier.matchParentSize()) {
+                            val w = size.width
+                            val h = size.height
+                            if (!isHolding || fingerY < 0f) {
+                                drawRect(color = maskColor)
+                            } else {
+                                val topSlit = (fingerY - slitHalfHeightPx).coerceIn(0f, h)
+                                val bottomSlit = (fingerY + slitHalfHeightPx).coerceIn(0f, h)
+                                if (topSlit > 0f) {
+                                    clipRect(left = 0f, top = 0f, right = w, bottom = topSlit) {
+                                        drawRect(color = maskColor)
+                                    }
                                 }
-                            }
-                            if (bottomSlit < h) {
-                                clipRect(left = 0f, top = bottomSlit, right = w, bottom = h) {
-                                    drawRect(color = maskColor)
+                                if (bottomSlit < h) {
+                                    clipRect(left = 0f, top = bottomSlit, right = w, bottom = h) {
+                                        drawRect(color = maskColor)
+                                    }
                                 }
+                                // Guías sutiles de ranura
+                                drawLine(
+                                    color = accentColor.copy(alpha = 0.35f),
+                                    start = Offset(0f, topSlit),
+                                    end = Offset(w, topSlit),
+                                    strokeWidth = 1.5f
+                                )
+                                drawLine(
+                                    color = accentColor.copy(alpha = 0.35f),
+                                    start = Offset(0f, bottomSlit),
+                                    end = Offset(w, bottomSlit),
+                                    strokeWidth = 1.5f
+                                )
                             }
-                            // Guías sutiles de ranura
-                            drawLine(
-                                color = accentColor.copy(alpha = 0.35f),
-                                start = Offset(0f, topSlit),
-                                end = Offset(w, topSlit),
-                                strokeWidth = 1.5f
-                            )
-                            drawLine(
-                                color = accentColor.copy(alpha = 0.35f),
-                                start = Offset(0f, bottomSlit),
-                                end = Offset(w, bottomSlit),
-                                strokeWidth = 1.5f
-                            )
                         }
                     }
                 }
 
-                if (!isHolding) {
+                if (slitMaskEnabled && !isHolding) {
                     Text(
                         text = "Mantén pulsado y desliza para leer",
                         style = MaterialTheme.typography.labelSmall,

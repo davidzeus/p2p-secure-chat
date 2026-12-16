@@ -30,6 +30,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -64,6 +65,8 @@ fun ChatRoomScreen(
     core: SecureChatCore,
     contact: VerifiedContactEntity,
     antiLookEnabled: Boolean,
+    slitMaskEnabled: Boolean,
+    onToggleSlitMask: (Boolean) -> Unit,
     onRatchetUpdated: (peerId: String, newRatchetJson: String) -> Unit,
     onBack: () -> Unit
 ) {
@@ -154,6 +157,23 @@ fun ChatRoomScreen(
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver")
                     }
+                },
+                actions = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "Ocultar",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Switch(
+                            checked = slitMaskEnabled,
+                            onCheckedChange = onToggleSlitMask
+                        )
+                    }
                 }
             )
         }
@@ -175,6 +195,7 @@ fun ChatRoomScreen(
                         AntiCameraSlitMessage(
                             message = msg,
                             safetyCode6 = contact.safetyCode6,
+                            slitMaskEnabled = slitMaskEnabled,
                             onPauseTimer = { core.pauseMessageTimer(msg.id) },
                             onResumeTimer = { core.resumeMessageTimer(msg.id) }
                         )
