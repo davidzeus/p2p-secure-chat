@@ -1,10 +1,10 @@
 use crate::identity::MasterIdentity;
-use crate::onion::{build_onion_packet, OnionRelayNode};
+use crate::onion::{build_onion_packet, OnionRelayNode, RelayEnvelope};
 use futures_util::{SinkExt, StreamExt};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -28,63 +28,87 @@ pub enum NetworkError {
     WebSocket(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RelayAuthEnvelope {
-    pub peer_id: String,
-    pub ed25519_pub_hex: String,
-    pub timestamp_sec: u64,
-    pub nonce_hex: String,
-    pub signature_hex: String,
+#[derive(Clone, Debug, Deserialize)]
+struct AuthChallenge {
+    #[serde(rename = "type")]
+    msg_type: String,
+    nonce_hex: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum WireControlMessage {
-    Auth(RelayAuthEnvelope),
-    OnionPacket {
-        packet_b64_hex: String,
-    },
-    DirectSealed {
-        recipient_peer_id: String,
-        sealed_json: String,
-    },
-    BurnAck {
-        recipient_peer_id: String,
-        msg_id: String,
-        signature_hex: String,
-    },
-    WipeSignal {
-        target_peer_id: String,
-        issuer_peer_id: String,
-        timestamp_sec: u64,
-        signature_hex: String,
-    },
-    HolePunchOffer {
-        target_peer_id: String,
-        public_addr: String,
-    },
+#[derive(Clone, Debug, Serialize)]
+struct AuthResponse {
+    #[serde(rename = "type")]
+    msg_type: String,
+    ed25519_pub_hex: String,
+    x25519_pub_hex: String,
+    signature_hex: String,
 }
 
-/// Construye token de autenticación Ed25519 para conectarse a un servidor relé WebSocket.
-pub fn build_relay_auth(identity: &MasterIdentity) -> RelayAuthEnvelope {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut nonce = [0u8; 16];
-    OsRng.fill_bytes(&mut nonce);
-    let nonce_hex = hex::encode(nonce);
+#[derive(Clone, Debug, Deserialize)]
+struct AuthOk {
+    #[serde(rename = "type")]
+    msg_type: String,
+}
 
-    let msg = format!("RELAY_AUTH_V1|{}|{}|{}", identity.peer_id(), ts, nonce_hex);
-    let sig = identity.sign_bytes(msg.as_bytes());
+/// Realiza el handshake `auth_challenge` -> `auth_response` -> `auth_ok` exigido por `p2p-chat-relay`.
+async fn authenticate_ws_stream<S>(
+    ws_stream: &mut S,
+    identity: &MasterIdentity,
+) -> Result<(), NetworkError>
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    let challenge_msg = timeout(Duration::from_secs(5), ws_stream.next())
+        .await
+        .map_err(|_| NetworkError::WebSocket("Timeout esperando auth_challenge".into()))?
+        .ok_or_else(|| NetworkError::WebSocket("Conexión cerrada antes de auth_challenge".into()))?
+        .map_err(|e| NetworkError::WebSocket(e.to_string()))?;
 
-    RelayAuthEnvelope {
-        peer_id: identity.peer_id().to_string(),
-        ed25519_pub_hex: hex::encode(identity.ed25519_pub()),
-        timestamp_sec: ts,
-        nonce_hex,
-        signature_hex: hex::encode(sig),
+    let challenge_txt = match challenge_msg {
+        Message::Text(t) => t.to_string(),
+        _ => return Err(NetworkError::WebSocket("Se esperaba texto auth_challenge".into())),
+    };
+
+    let challenge: AuthChallenge = serde_json::from_str(&challenge_txt)
+        .map_err(|e| NetworkError::WebSocket(format!("auth_challenge inválido: {e}")))?;
+    if challenge.msg_type != "auth_challenge" {
+        return Err(NetworkError::WebSocket("Handshake inesperado".into()));
     }
+
+    let nonce_bytes = hex::decode(&challenge.nonce_hex)
+        .map_err(|_| NetworkError::WebSocket("nonce_hex inválido".into()))?;
+    let sig = identity.sign_bytes(&nonce_bytes);
+
+    let resp = AuthResponse {
+        msg_type: "auth_response".to_string(),
+        ed25519_pub_hex: hex::encode(identity.ed25519_pub()),
+        x25519_pub_hex: hex::encode(identity.x25519_pub()),
+        signature_hex: hex::encode(sig),
+    };
+    let resp_json = serde_json::to_string(&resp).map_err(|e| NetworkError::WebSocket(e.to_string()))?;
+    ws_stream
+        .send(Message::Text(resp_json.into()))
+        .await
+        .map_err(|e| NetworkError::WebSocket(e.to_string()))?;
+
+    let ok_msg = timeout(Duration::from_secs(5), ws_stream.next())
+        .await
+        .map_err(|_| NetworkError::WebSocket("Timeout esperando auth_ok".into()))?
+        .ok_or_else(|| NetworkError::WebSocket("Autenticación rechazada por el relé".into()))?
+        .map_err(|e| NetworkError::WebSocket(e.to_string()))?;
+
+    let ok_txt = match ok_msg {
+        Message::Text(t) => t.to_string(),
+        _ => return Err(NetworkError::WebSocket("Se esperaba auth_ok".into())),
+    };
+    let ok: AuthOk = serde_json::from_str(&ok_txt)
+        .map_err(|e| NetworkError::WebSocket(format!("auth_ok inválido: {e}")))?;
+    if ok.msg_type != "auth_ok" {
+        return Err(NetworkError::WebSocket("auth_ok no confirmado".into()));
+    }
+    Ok(())
 }
 
 /// Descubrimiento STUN (RFC 5389 Binding Request) sobre UDP en userspace para Hole Punching.
@@ -93,7 +117,6 @@ pub async fn discover_stun_reflexive_addr(
     stun_server: &str,
 ) -> Result<SocketAddr, NetworkError> {
     let mut req = [0u8; 20];
-    // Binding Request: 0x0001, length 0x0000, Magic Cookie 0x2112A442
     req[0] = 0x00;
     req[1] = 0x01;
     req[2] = 0x00;
@@ -131,7 +154,6 @@ fn parse_stun_xor_mapped_addr(packet: &[u8]) -> Option<SocketAddr> {
         if idx + attr_len > packet.len() {
             break;
         }
-        // XOR-MAPPED-ADDRESS = 0x0020
         if attr_type == 0x0020 && attr_len >= 8 && packet[idx + 1] == 0x01 {
             let port = u16::from_be_bytes([packet[idx + 2], packet[idx + 3]]) ^ 0x2112;
             let ip_bytes = [
@@ -180,7 +202,6 @@ pub async fn send_p2p_noise_ik(
     .map_err(|_| NetworkError::P2pTimeout)?
     .map_err(|e| NetworkError::NoiseFailure(e.to_string()))?;
 
-    // Esperar confirmación ACK de handshake Noise_IK del peer (máximo 2.5s)
     let mut ack_buf = [0u8; 256];
     let (ack_len, _) = timeout(
         Duration::from_millis(P2P_HANDSHAKE_TIMEOUT_MS),
@@ -204,13 +225,16 @@ pub async fn send_onion_with_failover(
     available_relays: &[OnionRelayNode],
     recipient_home_relays: &[OnionRelayNode],
     recipient_peer_id: &str,
-    sealed_payload: &[u8],
+    msg_id: &str,
+    sealed_bytes: &[u8],
+    nonce_12: &[u8; 12],
+    eph_pub_hex: &str,
+    ttl_secs: Option<i64>,
 ) -> Result<(String, u8), NetworkError> {
     if recipient_home_relays.is_empty() && available_relays.is_empty() {
         return Err(NetworkError::AllRelaysFailed("Sin relés configurados".into()));
     }
 
-    // Intentar con cada home_relay del destinatario en orden hasta que uno responda
     let candidates: Vec<&OnionRelayNode> = if recipient_home_relays.is_empty() {
         available_relays.iter().collect()
     } else {
@@ -224,16 +248,15 @@ pub async fn send_onion_with_failover(
             available_relays,
             &single_exit,
             recipient_peer_id,
-            sealed_payload,
+            msg_id,
+            sealed_bytes,
+            nonce_12,
+            eph_pub_hex,
+            ttl_secs,
         )
         .map_err(|e| NetworkError::WebSocket(e.to_string()))?;
 
-        let wire_msg = WireControlMessage::OnionPacket {
-            packet_b64_hex: hex::encode(&built.packet_bytes),
-        };
-        let auth_msg = WireControlMessage::Auth(build_relay_auth(identity));
-
-        match send_ws_messages(&built.entry_relay_url, &[auth_msg, wire_msg]).await {
+        match send_ws_binary_packet(&built.entry_relay_url, identity, built.packet_bytes.to_vec()).await {
             Ok(()) => return Ok((built.entry_relay_url, built.hop_count)),
             Err(e) => {
                 last_err = format!("{}: {}", built.entry_relay_url, e);
@@ -244,17 +267,41 @@ pub async fn send_onion_with_failover(
     Err(NetworkError::AllRelaysFailed(last_err))
 }
 
-pub async fn send_ws_messages(
+async fn send_ws_binary_packet(
     relay_url: &str,
-    messages: &[WireControlMessage],
+    identity: &MasterIdentity,
+    packet_bytes: Vec<u8>,
 ) -> Result<(), NetworkError> {
-    let (mut ws_stream, _) = timeout(Duration::from_secs(4), connect_async(relay_url))
+    let (mut ws_stream, _) = timeout(Duration::from_secs(6), connect_async(relay_url))
         .await
         .map_err(|_| NetworkError::WebSocket(format!("Timeout conectando a {}", relay_url)))?
         .map_err(|e| NetworkError::WebSocket(e.to_string()))?;
 
-    for msg in messages {
-        let json = serde_json::to_string(msg).map_err(|e| NetworkError::WebSocket(e.to_string()))?;
+    authenticate_ws_stream(&mut ws_stream, identity).await?;
+
+    ws_stream
+        .send(Message::Binary(packet_bytes.into()))
+        .await
+        .map_err(|e| NetworkError::WebSocket(e.to_string()))?;
+
+    let _ = ws_stream.close(None).await;
+    Ok(())
+}
+
+pub async fn send_ws_envelopes(
+    relay_url: &str,
+    identity: &MasterIdentity,
+    envelopes: &[RelayEnvelope],
+) -> Result<(), NetworkError> {
+    let (mut ws_stream, _) = timeout(Duration::from_secs(6), connect_async(relay_url))
+        .await
+        .map_err(|_| NetworkError::WebSocket(format!("Timeout conectando a {}", relay_url)))?
+        .map_err(|e| NetworkError::WebSocket(e.to_string()))?;
+
+    authenticate_ws_stream(&mut ws_stream, identity).await?;
+
+    for env in envelopes {
+        let json = serde_json::to_string(env).map_err(|e| NetworkError::WebSocket(e.to_string()))?;
         ws_stream
             .send(Message::Text(json.into()))
             .await
@@ -267,28 +314,50 @@ pub async fn send_ws_messages(
 
 /// Verifica si un relé WebSocket está en línea (healthcheck rápido).
 pub async fn probe_relay_online(relay_url: &str) -> bool {
-    let Ok(Ok((mut ws, _))) = timeout(Duration::from_secs(3), connect_async(relay_url)).await else {
+    let Ok(Ok((mut ws, _))) = timeout(Duration::from_secs(4), connect_async(relay_url)).await else {
         return false;
     };
     let _ = ws.close(None).await;
     true
 }
 
-/// Conecta y escucha mensajes entrantes desde un relé WebSocket autenticado con Ed25519.
+/// Conecta, completa `auth_challenge` -> `auth_response` -> `auth_ok` y escucha mensajes entrantes.
 pub async fn listen_relay_loop(
     relay_url: String,
-    auth: RelayAuthEnvelope,
+    entropy: Vec<u8>,
     on_text_frame: impl Fn(String) + Send + Sync + 'static,
 ) {
+    let Ok(identity) = MasterIdentity::from_entropy(&entropy) else {
+        return;
+    };
+
     loop {
-        if let Ok(Ok((ws_stream, _))) = timeout(Duration::from_secs(6), connect_async(&relay_url)).await {
-            let (mut write, mut read) = ws_stream.split();
-            if let Ok(auth_json) = serde_json::to_string(&WireControlMessage::Auth(auth.clone())) {
-                let _ = write.send(Message::Text(auth_json.into())).await;
-            }
-            while let Some(Ok(msg)) = read.next().await {
-                if let Message::Text(txt) = msg {
-                    on_text_frame(txt.to_string());
+        if let Ok(Ok((mut ws_stream, _))) = timeout(Duration::from_secs(6), connect_async(&relay_url)).await {
+            if authenticate_ws_stream(&mut ws_stream, &identity).await.is_ok() {
+                let (mut write, mut read) = ws_stream.split();
+                let mut keepalive = tokio::time::interval(Duration::from_secs(25));
+                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+                loop {
+                    tokio::select! {
+                        _ = keepalive.tick() => {
+                            if write.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        incoming = read.next() => {
+                            match incoming {
+                                Some(Ok(Message::Text(txt))) => {
+                                    on_text_frame(txt.to_string());
+                                }
+                                Some(Ok(Message::Ping(p))) => {
+                                    let _ = write.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
         }

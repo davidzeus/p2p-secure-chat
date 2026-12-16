@@ -9,7 +9,7 @@ use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub const PADDING_BLOCK_SIZE: usize = 256;
+pub const PADDING_BLOCK_SIZE: usize = 128;
 pub const MAX_SKIP: usize = 64;
 
 #[derive(Debug, Error)]

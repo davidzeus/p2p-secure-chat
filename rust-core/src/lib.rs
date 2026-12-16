@@ -6,10 +6,11 @@ pub mod volatile_store;
 
 use crate::identity::{verify_ed25519_signature, MasterIdentity};
 use crate::network::{
-    build_relay_auth, discover_stun_reflexive_addr, listen_relay_loop, probe_relay_online,
-    send_onion_with_failover, send_p2p_noise_ik, send_ws_messages, WireControlMessage,
+    discover_stun_reflexive_addr, listen_relay_loop, probe_relay_online, send_onion_with_failover,
+    send_p2p_noise_ik, send_ws_envelopes,
 };
-use crate::onion::OnionRelayNode;
+use crate::onion::{OnionRelayNode, RelayEnvelope};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use crate::ratchet::{
     seal_sender_packet, unseal_sender_packet, FullDoubleRatchet, SealedInnerPayload,
     SealedSenderPacket,
@@ -338,6 +339,8 @@ impl SecureChatCore {
             peer_direct,
             always_hide,
             sealed_bytes,
+            sealed_nonce,
+            sealed_eph_hex,
             updated_ratchet_json,
             available_relays,
             recipient_relays,
@@ -386,6 +389,8 @@ impl SecureChatCore {
             };
             let sealed = seal_sender_packet(&peer_x_pub, &inner)
                 .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+            let sealed_nonce = sealed.nonce;
+            let sealed_eph_hex = hex::encode(sealed.ephemeral_pub);
             let sealed_bytes =
                 bincode::serialize(&sealed).map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
 
@@ -421,6 +426,8 @@ impl SecureChatCore {
                 peer_direct,
                 st.always_hide_ip,
                 sealed_bytes,
+                sealed_nonce,
+                sealed_eph_hex,
                 updated_ratchet_json,
                 available_relays,
                 recipient_relays,
@@ -428,6 +435,7 @@ impl SecureChatCore {
             )
         };
 
+        let msg_id_for_net = msg_id.clone();
         let transport = self.runtime.block_on(async move {
             // Nivel 1: P2P Directo Noise_IK si no está activo "Ocultar IP siempre"
             if !always_hide {
@@ -449,7 +457,11 @@ impl SecureChatCore {
                 &available_relays,
                 &recipient_relays,
                 &recipient_peer_id,
+                &msg_id_for_net,
                 &sealed_bytes,
+                &sealed_nonce,
+                &sealed_eph_hex,
+                ttl_secs.map(|t| t as i64),
             )
             .await
             .map_err(|e| CoreError::Network { msg: e.to_string() })?;
@@ -477,24 +489,30 @@ impl SecureChatCore {
     /// Inicia la escucha en segundo plano contra el relé WebSocket autenticado con Ed25519.
     pub fn start_relay_listener(&self, relay_url: String) {
         self.stop_relay_listener();
-        let auth = {
+        let entropy = {
             let st = self.state.lock().unwrap();
             let Some(id) = st.identity.as_ref() else {
                 return;
             };
-            build_relay_auth(id)
+            id.entropy_bytes().to_vec()
         };
         let state_arc = Arc::clone(&self.state);
         let handle = self.runtime.spawn(async move {
-            listen_relay_loop(relay_url, auth, move |frame| {
-                if let Ok(wire) = serde_json::from_str::<WireControlMessage>(&frame) {
-                    if let WireControlMessage::DirectSealed { sealed_json, .. } = wire {
+            listen_relay_loop(relay_url, entropy, move |frame| {
+                if let Ok(RelayEnvelope::CipherMessage {
+                    ciphertext_b64,
+                    ttl_secs,
+                    ..
+                }) = serde_json::from_str::<RelayEnvelope>(&frame)
+                {
+                    if let Ok(bytes) = B64.decode(ciphertext_b64.trim()) {
                         let mut st = state_arc.lock().unwrap();
-                        let _ = process_sealed_packet_in_state(&mut st, &sealed_json, None);
+                        let _ = process_sealed_bytes_in_state(
+                            &mut st,
+                            &bytes,
+                            ttl_secs.map(|t| t as u64),
+                        );
                     }
-                } else if serde_json::from_str::<SealedSenderPacket>(&frame).is_ok() {
-                    let mut st = state_arc.lock().unwrap();
-                    let _ = process_sealed_packet_in_state(&mut st, &frame, None);
                 }
             })
             .await;
@@ -614,29 +632,28 @@ impl SecureChatCore {
 
 impl SecureChatCore {
     fn dispatch_burn_acks(&self, burned: Vec<(String, String)>) {
-        let (relays, sigs): (Vec<String>, Vec<WireControlMessage>) = {
+        let (relays, entropy, envs): (Vec<String>, Vec<u8>, Vec<RelayEnvelope>) = {
             let st = self.state.lock().unwrap();
             let Some(id) = st.identity.as_ref() else {
                 return;
             };
             let relay_urls: Vec<String> = st.available_relays.iter().map(|r| r.url.clone()).collect();
-            let msgs = burned
+            let envs = burned
                 .into_iter()
-                .map(|(peer_id, msg_id)| {
-                    let sig = id.sign_bytes(format!("BURN_ACK|{}|{}", peer_id, msg_id).as_bytes());
-                    WireControlMessage::BurnAck {
-                        recipient_peer_id: peer_id,
-                        msg_id,
-                        signature_hex: hex::encode(sig),
-                    }
+                .map(|(peer_id, msg_id)| RelayEnvelope::BurnAck {
+                    target_peer_id: peer_id,
+                    from_peer_id: None,
+                    msg_id,
                 })
                 .collect();
-            (relay_urls, msgs)
+            (relay_urls, id.entropy_bytes().to_vec(), envs)
         };
 
         if let Some(first_relay) = relays.first().cloned() {
             self.runtime.spawn(async move {
-                let _ = send_ws_messages(&first_relay, &sigs).await;
+                if let Ok(id) = MasterIdentity::from_entropy(&entropy) {
+                    let _ = send_ws_envelopes(&first_relay, &id, &envs).await;
+                }
             });
         }
     }
@@ -647,12 +664,22 @@ fn process_sealed_packet_in_state(
     sealed_data: &str,
     ttl_secs: Option<u64>,
 ) -> Result<VolatileMessageView, CoreError> {
-    let packet: SealedSenderPacket = if let Ok(bytes) = hex::decode(sealed_data.trim()) {
-        bincode::deserialize(&bytes).map_err(|e| CoreError::Crypto { msg: e.to_string() })?
-    } else {
-        serde_json::from_str(sealed_data)
-            .map_err(|e| CoreError::Crypto { msg: e.to_string() })?
-    };
+    if let Ok(bytes) = hex::decode(sealed_data.trim()) {
+        return process_sealed_bytes_in_state(st, &bytes, ttl_secs);
+    }
+    let packet: SealedSenderPacket = serde_json::from_str(sealed_data)
+        .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+    let bytes = bincode::serialize(&packet).map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+    process_sealed_bytes_in_state(st, &bytes, ttl_secs)
+}
+
+fn process_sealed_bytes_in_state(
+    st: &mut CoreState,
+    sealed_bytes: &[u8],
+    ttl_secs: Option<u64>,
+) -> Result<VolatileMessageView, CoreError> {
+    let packet: SealedSenderPacket = bincode::deserialize(sealed_bytes)
+        .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
 
     let (our_x_priv, our_mlkem_dk) = {
         let id = st.identity.as_ref().ok_or(CoreError::IdentityNotLoaded)?;
