@@ -1,0 +1,93 @@
+Actúa como un ingeniero principal de seguridad móvil (Android/Kotlin) y criptografía aplicada en Rust. Construye el proyecto completo `p2p-secure-chat-android`: una aplicación de mensajería ultra segura para Android con arquitectura híbrida **Kotlin (Jetpack Compose) + Núcleo Nativo en Rust (`UniFFI`)**.
+
+### 1. Identidad, Cero Login y Criptografía (Rust)
+- **Cero Login y Cero IDs de Hardware:** Prohibido usar teléfono, email, contraseñas, dirección MAC, IMEI o `ANDROID_ID`. Cero SDKs de telemetría o servicios externos (sin Firebase/Crashlytics).
+- **Semilla BIP-39 (12 palabras en español) + Hardware (`StrongBox`):**
+  - En el primer arranque, Rust genera 16 bytes de entropía (`OsRng`) y deriva una frase semilla de **12 palabras en español (BIP-39)** mostrada **UNA ÚNICA VEZ** en pantalla (con `FLAG_SECURE`). Si el usuario las guarda, recupera su identidad en cualquier teléfono; si las pierde y pierde el dispositivo, la cuenta es irrecuperable y crea una nueva desde cero.
+  - La entropía se sella en **Android Keystore (`StrongBox` / TEE)** protegido con `BiometricPrompt`.
+  - Desde esos 16 bytes, Rust deriva determinísticamente con `BLAKE3`:
+    1. Clave de firma `Ed25519`
+    2. Clave de intercambio `X25519`
+    3. Clave poscuántica `ML-KEM-768` (FIPS 203 vía `libcrux-ml-kem`)
+    4. `peer_id` público = `blake3(ed25519_pub || x25519_pub)` en hex
+    5. Clave de 32 bytes para `SQLCipher` (usada exclusivamente para contactos verificados y estado del ratchet; NUNCA historial de mensajes).
+- **Intercambio por QR Efímero Firmado + Lista de Relés con Failover:**
+  - Sin búsqueda global en servidor. Los contactos se agregan en persona mediante un QR dinámico que rota cada **60 segundos**, firmado con `Ed25519`.
+  - El QR contiene: `ed25519_pub_hex`, `x25519_pub_hex`, `mlkem768_pub_hex`, `home_relays` (lista ordenada de URLs `wss://` de relés propios/comunitarios), `timestamp_sec`, `nonce_hex` y `signature_hex`.
+  - El escáner rechaza QRs con >60s o firma inválida y muestra un código corto de verificación de 6 dígitos (`BLAKE3(pub_A || pub_B)`).
+  - Permite configurar en ajustes el **Relé Hogar por defecto** (con soporte para que usuarios avanzados agreguen la URL `wss://` de su propio servidor Docker o escanear el QR de `/node-info` de nuevos nodos comunitarios).
+- **Full Double Ratchet Híbrido Poscuántico (Clave única por mensaje):**
+  - Inicializado con secreto híbrido `X25519 + ML-KEM-768`.
+  - **Double Ratchet completo (`FullDoubleRatchet`):** cada mensaje individual cifra con una clave `ChaCha20-Poly1305` única que se destruye con `zeroize` inmediatamente después de usarse; cada respuesta rota el par asimétrico `X25519` renovando la `Root Key` (*Post-Compromise Security*).
+  - **Padding constante a bloques de 512 bytes** (anti-análisis de tráfico), **Sealed Sender** y caché de `skipped_keys` en RAM limitada (`MAX_SKIP = 64`).
+- **Transporte Adaptativo (P2P UDP Noise_IK + Cebolla Multi-Salto con Degradación Automática):**
+  - **Nivel 1 (P2P Directo):** Descubrimiento STUN + *UDP Hole Punching* coordinado por WebSocket, cifrando cada datagrama UDP con **`Noise_IK_25519_ChaChaPoly_BLAKE2s`** (`snow`) en *userspace* (sin `VpnService`).
+  - **Nivel 2 (Enrutamiento Cebolla 1024B con degradación dinámica):** Si el P2P directo falla tras 2.5s o el modo *"Ocultar IP siempre"* está activo, construye un paquete `OnionHop` de 1024 bytes usando los nodos online disponibles (3 saltos si hay >=3 nodos activos, 2 saltos si hay 2, o 1 salto directo hacia el primer `home_relay` vivo del destinatario si solo hay 1 nodo encendido como al iniciar en casa).
+  - **Failover automático:** Si el primer `home_relay` del destinatario está caído, reintenta automáticamente con el siguiente de su lista `home_relays`.
+
+### 2. Defensas Anti-Coacción, Anti-Captura y Anti-Miradas
+- **Bóveda Invertida:**
+  - Al abrir la app normalmente (con huella, rostro o PIN habitual), muestra siempre una **interfaz señuelo vacía** (sin mensajes ni contactos sensibles).
+  - La bóveda real se desbloquea únicamente mediante un **gesto oculto configurable** (ej. mantener presionado el ícono superior 3 segundos o escribir una palabra clave en el buscador) cuando el usuario está a salvo.
+- **Almacén de Mensajes 100% Volátil en RAM (`VolatileVault` en Rust):**
+  - Ningún mensaje descifrado toca el disco ni `SQLCipher`.
+  - El temporizador de autodestrucción usa reloj monotónico (`std::time::Instant`) y **solo arranca cuando el destinatario abre el chat y el mensaje está visible**.
+  - **Pausa táctil acotada (*Hold-to-Read*):** mantener el dedo presionado detiene la cuenta regresiva; al soltarlo, continúa. Impone un techo máximo absoluto (`hard_ttl`, ej. 60s) que destruye el mensaje aunque se mantenga pulsado.
+  - Al llegar a `0`, salir del chat, apagar la pantalla o pasar a segundo plano: ejecuta `burn_all()` (`zeroize`) y envía `BurnAck` cifrado al remitente.
+- **Prohibición Total de Captura y Mitigación de Foto Externa:**
+  - `FLAG_SECURE` aplicado globalmente en `MainActivity`, diálogos y `BottomSheet`s.
+  - En Android 14+ (API 34+) registra `ScreenCaptureCallback` y en Android 15+ (API 35+) `addScreenRecordingCallback`: cualquier intento de captura dispara `burn_all()` inmediato en Rust.
+  - **Lectura por Ranura Táctil (`AntiCameraSlitMessage`):** el mensaje permanece cubierto y solo destapa una franja estrecha de 1–2 líneas bajo el dedo del usuario mientras desliza verticalmente, impidiendo fotografiar el mensaje completo con otro teléfono.
+  - **Marca de agua forense sutil (Canary Pattern):** micro-patrón derivado del fingerprint del destinatario sobre el fondo de la burbuja.
+- **Antimiradas (Cámara Frontal Local en Memoria):**
+  - Con **CameraX + ML Kit Face Detection** procesando frames únicamente en RAM (sin guardar ni transmitir imágenes): si detecta **más de 1 rostro** mirando la pantalla o pierde el rostro del usuario, oculta instantáneamente los mensajes y pausa la lectura.
+- **Kill Switches Silenciosos:**
+  - **Dead Man's Switch:** `WorkManager` destruye la clave de `StrongBox` si la bóveda real no se abre en el plazo configurado (ej. 12h/24h).
+  - **Borrado Remoto Firmado (`WipeSignal`):** destruye `StrongBox`, `SQLCipher` y RAM en segundo plano sin alertas visuales al recibir un comando firmado `Ed25519` de un contacto autorizado.
+  - **Gatillo físico silencioso:** pulsación rápida consecutiva de botones de volumen/encendido (5 veces) que borra todo al instante sin aviso en pantalla.
+
+### 3. Estructura del Proyecto
+p2p-secure-chat-android/
+├── rust-core/
+│   ├── Cargo.toml
+│   ├── build-android.sh                 # Compila .so con cargo-ndk (arm64-v8a) y bindings Kotlin UniFFI
+│   └── src/
+│       ├── lib.rs                       # Interfaz UniFFI + zeroize
+│       ├── identity.rs                  # BIP-39 (12 palabras español), BLAKE3, QR efímero firmado con home_relays
+│       ├── ratchet.rs                   # FullDoubleRatchet (X25519 + ML-KEM-768) + padding 512B + Sealed Sender
+│       ├── onion.rs                     # Constructor de paquetes cebolla 1024B con degradación dinámica 1..3 saltos
+│       ├── volatile_store.rs            # VolatileVault en RAM con reloj monotónico, pausa acotada y hard_ttl
+│       └── network.rs                   # WebSocket (auth Ed25519) + failover home_relays + STUN + UDP Noise_IK
+└── android-app/
+    ├── settings.gradle.kts
+    ├── build.gradle.kts
+    └── app/
+        ├── build.gradle.kts             # Compose, SQLCipher, Biometric, CameraX, ML Kit (Barcode + Face), WorkManager, ZXing
+        └── src/main/
+            ├── AndroidManifest.xml
+            ├── res/xml/network_security_config.xml  # Certificate Pinning TLS configurable
+            └── java/com/securechat/p2p/
+                ├── MainActivity.kt                  # FLAG_SECURE + ScreenCaptureCallback + Lifecycle burn_all()
+                ├── security/
+                │   ├── StrongBoxVault.kt            # Sellado/dessellado hardware + autodestrucción
+                │   ├── DeadManWorker.kt             # WorkManager Dead Man's Switch
+                │   ├── HardwarePanicTrigger.kt      # Gatillo físico silencioso de botones
+                │   ├── AntiLookObserver.kt          # CameraX + ML Kit Face Detection 100% local en RAM
+                │   └── SecureClipboard.kt           # Borrado automático a los 20s
+                ├── data/
+                │   └── EncryptedDatabase.kt         # SQLCipher AES-256 (contactos + home_relays + ratchet)
+                └── ui/
+                    ├── DecoyVaultScreen.kt          # Interfaz señuelo vacía por defecto + gesto oculto
+                    ├── OnboardingScreen.kt          # Crear cuenta (12 palabras 1 sola vez) o Recuperar
+                    ├── RelaySettingsScreen.kt       # Configurar Relé Hogar propio o escanear nodos adicionales
+                    ├── QrExchangeScreen.kt          # Mostrar QR efímero (60s) + escáner CameraX/ML Kit
+                    ├── ChatListScreen.kt            # Contactos verificados e indicador P2P / Saltos Cebolla
+                    ├── ChatRoomScreen.kt            # Chat volátil integrado con AntiLookObserver
+                    └── AntiCameraSlitMessage.kt     # Ranura táctil + Hold-to-Read + marca de agua forense
+
+### 4. Requisitos de Calidad
+- Toda memoria sensible en Rust debe implementar `Zeroize` y `ZeroizeOnDrop`.
+- Kotlin nunca debe guardar claves privadas, frase semilla ni mensajes en claro en `SharedPreferences`, disco ni variables persistentes de la JVM.
+- Incluye `build-android.sh` listo para ejecutar con `cargo-ndk` y `uniffi-bindgen`, además de instrucciones claras para configurar la URL `wss://` de tu nodo inicial en casa.
+
+Genera todo el código fuente completo de ambos módulos (`rust-core` y `android-app`) listo para compilar.

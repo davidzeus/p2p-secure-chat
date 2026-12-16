@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Prohibir tráfico en claro (ws:// o http://) en toda la aplicación -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!--
+      Configuración de Certificate Pinning TLS para tu nodo relé hogar o nodos comunitarios.
+      Reemplaza "relay.tudominio.ejemplo" y el digest SHA-256 SPKI real de tu certificado TLS.
+      Para obtener el pin SHA-256 de tu servidor:
+        openssl s_client -connect relay.tudominio.ejemplo:443 -servername relay.tudominio.ejemplo | \
+        openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | \
+        openssl dgst -sha256 -binary | openssl enc -base64
+    -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">relay.tudominio.ejemplo</domain>
+        <pin-set expiration="2028-01-01">
+            <pin digest="SHA-256">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</pin>
+            <!-- Pin de respaldo (backup pin) recomendado -->
+            <pin digest="SHA-256">BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=</pin>
+        </pin-set>
+    </domain-config>
+</network-security-config>

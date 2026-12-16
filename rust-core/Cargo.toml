@@ -1,0 +1,41 @@
+[package]
+name = "p2p-secure-chat-core"
+version = "0.1.0"
+edition = "2021"
+description = "Núcleo criptográfico y de red P2P/Onion poscuántico para p2p-secure-chat-android"
+
+[lib]
+name = "p2p_secure_chat_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+uniffi = { version = "0.28", features = ["cli"] }
+zeroize = { version = "1.8", features = ["derive"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+bip39 = { version = "2.1", features = ["spanish"] }
+blake3 = "1.5"
+ed25519-dalek = { version = "2.1", features = ["zeroize"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+libcrux-ml-kem = "0.0.2"
+chacha20poly1305 = { version = "0.10", features = ["zeroize"] }
+snow = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+hex = "0.4"
+thiserror = "2.0"
+subtle = "2.6"
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+url = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
