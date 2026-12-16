@@ -1,5 +1,9 @@
 package com.securechat.p2p.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.securechat.p2p.data.VerifiedContactEntity
 import com.securechat.p2p.security.AntiLookObserver
@@ -65,15 +70,35 @@ fun ChatRoomScreen(
     var draft by remember { mutableStateOf("") }
     var transportLabel by remember { mutableStateOf("Listo (P2P / Cebolla 1024B)") }
     var hideForAntiLook by remember { mutableStateOf(false) }
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+    }
+
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
     // Antimiradas 100% local en RAM
-    DisposableEffect(lifecycleOwner) {
-        val observer = AntiLookObserver(context) { shouldHide, _ ->
-            hideForAntiLook = shouldHide
+    DisposableEffect(lifecycleOwner, hasCameraPermission) {
+        val observer = if (hasCameraPermission) {
+            AntiLookObserver(context) { shouldHide, _ ->
+                hideForAntiLook = shouldHide
+            }.also { it.start(lifecycleOwner) }
+        } else {
+            null
         }
-        observer.start(lifecycleOwner)
         onDispose {
-            observer.stop()
+            observer?.stop()
             core.burnAll()
         }
     }
