@@ -1,5 +1,5 @@
 use bip39::{Language, Mnemonic};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use libcrux_ml_kem::mlkem768::{self, MlKem768KeyPair, MlKem768PrivateKey, MlKem768PublicKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};

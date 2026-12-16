@@ -52,8 +52,8 @@ fun RelaySettingsScreen(
     onSaveRelay: (RelayNodeEntity) -> Unit,
     onBack: () -> Unit
 ) {
-    var urlInput by remember { mutableStateOf("wss://") }
-    var pubHexInput by remember { mutableStateOf("") }
+    var urlInput by remember { mutableStateOf("wss://brum.agnux.net.ar/ws") }
+    var pubHexInput by remember { mutableStateOf("f861fb3702c95c3717a69e7f5019b3066beb27efeee6c58751d037ec41e25f74") }
     var isHomeDefault by remember { mutableStateOf(true) }
     var nodeInfoJsonInput by remember { mutableStateOf("") }
     var probeStatus by remember { mutableStateOf<String?>(null) }
@@ -104,11 +104,11 @@ fun RelaySettingsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
-                        if (urlInput.startsWith("wss://") && pubHexInput.length == 64) {
+                        if ((urlInput.startsWith("wss://") || urlInput.startsWith("ws://")) && pubHexInput.length == 64) {
                             onSaveRelay(RelayNodeEntity(urlInput, pubHexInput, isHomeDefault))
                             probeStatus = "Nodo guardado en SQLCipher."
                         } else {
-                            probeStatus = "Requiere URL wss:// y clave X25519 de 64 hex."
+                            probeStatus = "Requiere URL wss:// (o ws:// en LAN) y clave X25519 de 64 hex."
                         }
                     }
                 ) {
@@ -136,7 +136,7 @@ fun RelaySettingsScreen(
                     nodeInfoJsonInput = raw
                     runCatching {
                         val obj = JSONObject(raw)
-                        urlInput = obj.getString("url")
+                        urlInput = obj.optString("ws_url").ifEmpty { obj.getString("url") }
                         pubHexInput = obj.getString("x25519_pub_hex")
                     }
                 },

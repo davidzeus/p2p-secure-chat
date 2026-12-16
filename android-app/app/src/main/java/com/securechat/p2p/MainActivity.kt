@@ -209,7 +209,16 @@ class MainActivity : FragmentActivity() {
             )
         }
 
-        val loadedRelays = opened.getAllRelays()
+        var loadedRelays = opened.getAllRelays()
+        if (loadedRelays.isEmpty()) {
+            val defaultRelay = RelayNodeEntity(
+                url = "wss://brum.agnux.net.ar/ws",
+                x25519PubHex = "f861fb3702c95c3717a69e7f5019b3066beb27efeee6c58751d037ec41e25f74",
+                isHomeDefault = true
+            )
+            opened.upsertRelay(defaultRelay)
+            loadedRelays = opened.getAllRelays()
+        }
         relays = loadedRelays
         core.setAvailableRelays(
             loadedRelays.map { RelayConfigEntry(it.url, it.x25519PubHex) }

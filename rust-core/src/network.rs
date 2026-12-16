@@ -1,6 +1,6 @@
 use crate::identity::MasterIdentity;
 use crate::onion::{build_onion_packet, OnionRelayNode};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;

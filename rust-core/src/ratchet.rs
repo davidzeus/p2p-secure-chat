@@ -5,7 +5,6 @@ use chacha20poly1305::{
 use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768PrivateKey, MlKem768PublicKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -83,7 +82,7 @@ pub struct FullDoubleRatchet {
     nr: u32,
     pn: u32,
     pending_mlkem_ct: Option<Vec<u8>>,
-    skipped_keys: VecDeque<SkippedKeyEntry>,
+    skipped_keys: Vec<SkippedKeyEntry>,
 }
 
 impl FullDoubleRatchet {
@@ -120,7 +119,7 @@ impl FullDoubleRatchet {
             nr: 0,
             pn: 0,
             pending_mlkem_ct: Some(ct.as_slice().to_vec()),
-            skipped_keys: VecDeque::with_capacity(MAX_SKIP),
+            skipped_keys: Vec::with_capacity(MAX_SKIP),
         })
     }
 
@@ -157,7 +156,7 @@ impl FullDoubleRatchet {
             nr: 0,
             pn: 0,
             pending_mlkem_ct: None,
-            skipped_keys: VecDeque::with_capacity(MAX_SKIP),
+            skipped_keys: Vec::with_capacity(MAX_SKIP),
         })
     }
 
@@ -206,7 +205,7 @@ impl FullDoubleRatchet {
             .iter()
             .position(|k| k.dh_pub == envelope.header.dh_pub && k.n == envelope.header.n)
         {
-            let mut entry = self.skipped_keys.remove(pos).unwrap();
+            let mut entry = self.skipped_keys.remove(pos);
             let res = decrypt_with_key(&entry.message_key, envelope);
             entry.zeroize();
             return res;
@@ -240,12 +239,11 @@ impl FullDoubleRatchet {
                 let (next_ck_r, mk) = kdf_ck(&ck_r);
                 ck_r = next_ck_r;
                 if self.skipped_keys.len() >= MAX_SKIP {
-                    if let Some(mut old) = self.skipped_keys.pop_front() {
-                        old.zeroize();
-                    }
+                    let mut old = self.skipped_keys.remove(0);
+                    old.zeroize();
                 }
                 if let Some(dh_r) = self.dh_r_pub {
-                    self.skipped_keys.push_back(SkippedKeyEntry {
+                    self.skipped_keys.push(SkippedKeyEntry {
                         dh_pub: dh_r,
                         n: self.nr,
                         message_key: mk,

@@ -7,20 +7,17 @@
         </trust-anchors>
     </base-config>
 
-    <!--
-      Configuración de Certificate Pinning TLS para tu nodo relé hogar o nodos comunitarios.
-      Reemplaza "relay.tudominio.ejemplo" y el digest SHA-256 SPKI real de tu certificado TLS.
-      Para obtener el pin SHA-256 de tu servidor:
-        openssl s_client -connect relay.tudominio.ejemplo:443 -servername relay.tudominio.ejemplo | \
-        openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | \
-        openssl dgst -sha256 -binary | openssl enc -base64
-    -->
+    <!-- Certificate Pinning TLS para home-relay-01 (brum.agnux.net.ar) -->
     <domain-config cleartextTrafficPermitted="false">
-        <domain includeSubdomains="true">relay.tudominio.ejemplo</domain>
+        <domain includeSubdomains="true">brum.agnux.net.ar</domain>
         <pin-set expiration="2028-01-01">
-            <pin digest="SHA-256">AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</pin>
-            <!-- Pin de respaldo (backup pin) recomendado -->
-            <pin digest="SHA-256">BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=</pin>
+            <!-- Leaf: CN=agnux.net.ar -->
+            <pin digest="SHA-256">hD7WkDy2i4kebUDAhWkqUMfBETgQEgu3uVKN1TDgc48=</pin>
+            <!-- Intermediate: CN=YE2, O=Let's Encrypt -->
+            <pin digest="SHA-256">s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=</pin>
+            <!-- Backup Roots: ISRG Root YE / ISRG Root X2 -->
+            <pin digest="SHA-256">sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=</pin>
+            <pin digest="SHA-256">diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=</pin>
         </pin-set>
     </domain-config>
 </network-security-config>

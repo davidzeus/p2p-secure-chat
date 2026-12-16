@@ -514,6 +514,16 @@ impl SecureChatCore {
         let list = st.vault.list_for_peer(&sender_id);
         list.into_iter()
             .find(|m| m.id == msg_id)
+            .map(|m| VolatileMessageView {
+                id: m.id,
+                peer_id: m.peer_id,
+                sender_peer_id: m.sender_peer_id,
+                content: m.content,
+                is_outgoing: m.is_outgoing,
+                remaining_secs: m.remaining_secs,
+                hard_remaining_secs: m.hard_remaining_secs,
+                is_paused: m.is_paused,
+            })
             .ok_or(CoreError::Crypto {
                 msg: "Error al leer mensaje volátil".into(),
             })

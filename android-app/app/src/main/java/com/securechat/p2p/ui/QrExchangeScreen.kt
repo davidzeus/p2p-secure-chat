@@ -62,7 +62,7 @@ import java.util.concurrent.Executors
  * Intercambio presencial por QR Efímero firmado con Ed25519 (rota cada 60s).
  * Rechaza QRs >60s o firma inválida y muestra código corto de verificación de 6 dígitos.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalGetImage::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QrExchangeScreen(
     core: SecureChatCore,
