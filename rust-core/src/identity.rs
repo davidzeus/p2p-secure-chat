@@ -179,43 +179,127 @@ impl MasterIdentity {
         signing_key.sign(message).to_bytes()
     }
 
-    /// Genera un QR efímero firmado con Ed25519 válido por 60 segundos.
+    /// Genera un QR efímero compacto (SC1:Base45, modo Alfanumérico QR) firmado con Ed25519 válido por 60s.
     pub fn generate_ephemeral_qr(&self, home_relays: Vec<String>) -> Result<String, IdentityError> {
         let timestamp_sec = current_unix_secs();
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
 
-        let ed25519_pub_hex = hex::encode(self.ed25519_pub);
-        let x25519_pub_hex = hex::encode(self.x25519_pub);
-        let mlkem768_pub_hex = hex::encode(self.mlkem_ek);
-        let nonce_hex = hex::encode(nonce);
+        let mut body = Vec::with_capacity(1400);
+        body.push(1u8); // version 1
+        body.extend_from_slice(&self.ed25519_pub);
+        body.extend_from_slice(&self.x25519_pub);
+        body.extend_from_slice(&self.mlkem_ek);
+        body.extend_from_slice(&timestamp_sec.to_be_bytes());
+        body.extend_from_slice(&nonce);
 
-        let canonical = canonical_qr_signing_bytes(
-            &ed25519_pub_hex,
-            &x25519_pub_hex,
-            &mlkem768_pub_hex,
-            &home_relays,
-            timestamp_sec,
-            &nonce_hex,
-        );
-        let sig = self.sign_bytes(&canonical);
+        let relay_count = home_relays.len().min(8) as u8;
+        body.push(relay_count);
+        for r in home_relays.iter().take(relay_count as usize) {
+            let rb = r.as_bytes();
+            let len = rb.len().min(512) as u16;
+            body.extend_from_slice(&len.to_be_bytes());
+            body.extend_from_slice(&rb[..len as usize]);
+        }
 
-        let payload = EphemeralQrPayload {
-            ed25519_pub_hex,
-            x25519_pub_hex,
-            mlkem768_pub_hex,
-            home_relays,
-            timestamp_sec,
-            nonce_hex,
-            signature_hex: hex::encode(sig),
-        };
+        let sig = self.sign_bytes(&body);
+        body.extend_from_slice(&sig);
 
-        serde_json::to_string(&payload).map_err(|e| IdentityError::InvalidQrPayload(e.to_string()))
+        Ok(format!("SC1:{}", base45_encode(&body)))
     }
 
-    /// Verifica un QR efímero escaneado: rechaza >60s o firma Ed25519 inválida.
-    /// Retorna los datos del contacto verificado y el código corto de 6 dígitos simétrico.
-    pub fn verify_ephemeral_qr(&self, qr_json: &str) -> Result<VerifiedContactBundle, IdentityError> {
+    /// Verifica un QR efímero escaneado (formato compacto SC1:Base45 o JSON legado):
+    /// rechaza >60s o firma Ed25519 inválida.
+    pub fn verify_ephemeral_qr(&self, qr_data: &str) -> Result<VerifiedContactBundle, IdentityError> {
+        let trimmed = qr_data.trim();
+        if let Some(b45) = trimmed.strip_prefix("SC1:") {
+            return self.verify_compact_qr(b45);
+        }
+        self.verify_json_qr(trimmed)
+    }
+
+    fn verify_compact_qr(&self, b45: &str) -> Result<VerifiedContactBundle, IdentityError> {
+        let raw = base45_decode(b45).map_err(IdentityError::InvalidQrPayload)?;
+        // Mínimo: 1 + 32 + 32 + 1184 + 8 + 16 + 1 + 64 = 1338 bytes
+        if raw.len() < 1338 {
+            return Err(IdentityError::InvalidQrPayload("QR compacto truncado".into()));
+        }
+        let sig_offset = raw.len() - 64;
+        let signed_body = &raw[..sig_offset];
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes.copy_from_slice(&raw[sig_offset..]);
+
+        if signed_body[0] != 1u8 {
+            return Err(IdentityError::InvalidQrPayload("Versión QR no soportada".into()));
+        }
+        let mut idx = 1;
+        let mut ed_pub_bytes = [0u8; 32];
+        ed_pub_bytes.copy_from_slice(&signed_body[idx..idx + 32]);
+        idx += 32;
+
+        let mut x_pub_bytes = [0u8; 32];
+        x_pub_bytes.copy_from_slice(&signed_body[idx..idx + 32]);
+        idx += 32;
+
+        let mut mlkem_pub_bytes = [0u8; 1184];
+        mlkem_pub_bytes.copy_from_slice(&signed_body[idx..idx + 1184]);
+        idx += 1184;
+
+        let timestamp_sec = u64::from_be_bytes(signed_body[idx..idx + 8].try_into().unwrap());
+        idx += 8;
+
+        // Saltar nonce (16 bytes)
+        idx += 16;
+
+        let relay_count = signed_body[idx] as usize;
+        idx += 1;
+        let mut home_relays = Vec::with_capacity(relay_count);
+        for _ in 0..relay_count {
+            if idx + 2 > signed_body.len() {
+                return Err(IdentityError::InvalidQrPayload("Lista de relés corrupta".into()));
+            }
+            let rlen = u16::from_be_bytes([signed_body[idx], signed_body[idx + 1]]) as usize;
+            idx += 2;
+            if idx + rlen > signed_body.len() {
+                return Err(IdentityError::InvalidQrPayload("URL de relé truncada".into()));
+            }
+            let url = String::from_utf8(signed_body[idx..idx + rlen].to_vec())
+                .map_err(|_| IdentityError::InvalidQrPayload("URL UTF-8 inválida".into()))?;
+            idx += rlen;
+            home_relays.push(url);
+        }
+
+        let now = current_unix_secs();
+        if now.abs_diff(timestamp_sec) > QR_MAX_AGE_SECS {
+            return Err(IdentityError::QrExpired);
+        }
+
+        let mlkem_pk = MlKem768PublicKey::from(mlkem_pub_bytes);
+        if !mlkem768::validate_public_key(&mlkem_pk) {
+            return Err(IdentityError::InvalidPublicKey("ML-KEM-768 inválida".into()));
+        }
+
+        let verifying_key = VerifyingKey::from_bytes(&ed_pub_bytes)
+            .map_err(|e| IdentityError::InvalidPublicKey(e.to_string()))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify_strict(signed_body, &signature)
+            .map_err(|_| IdentityError::InvalidSignature)?;
+
+        let peer_id = compute_peer_id(&ed_pub_bytes, &x_pub_bytes);
+        let safety_code_6 = compute_safety_code_6(&self.ed25519_pub, &ed_pub_bytes);
+
+        Ok(VerifiedContactBundle {
+            peer_id,
+            ed25519_pub: ed_pub_bytes,
+            x25519_pub: x_pub_bytes,
+            mlkem768_pub: mlkem_pub_bytes,
+            home_relays,
+            safety_code_6,
+        })
+    }
+
+    fn verify_json_qr(&self, qr_json: &str) -> Result<VerifiedContactBundle, IdentityError> {
         let payload: EphemeralQrPayload = serde_json::from_str(qr_json)
             .map_err(|e| IdentityError::InvalidQrPayload(e.to_string()))?;
 
@@ -349,4 +433,68 @@ fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+const BASE45_ALPHABET: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+
+fn base45_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 3 + 1) / 2);
+    for chunk in data.chunks(2) {
+        if chunk.len() == 2 {
+            let v = (chunk[0] as usize) * 256 + (chunk[1] as usize);
+            let e = v / (45 * 45);
+            let d = (v / 45) % 45;
+            let c = v % 45;
+            out.push(BASE45_ALPHABET[c] as char);
+            out.push(BASE45_ALPHABET[d] as char);
+            out.push(BASE45_ALPHABET[e] as char);
+        } else {
+            let v = chunk[0] as usize;
+            let d = v / 45;
+            let c = v % 45;
+            out.push(BASE45_ALPHABET[c] as char);
+            out.push(BASE45_ALPHABET[d] as char);
+        }
+    }
+    out
+}
+
+fn base45_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() * 2) / 3);
+    let mut i = 0;
+    while i < bytes.len() {
+        let rem = bytes.len() - i;
+        if rem >= 3 {
+            let c = b45_val(bytes[i])?;
+            let d = b45_val(bytes[i + 1])?;
+            let e = b45_val(bytes[i + 2])?;
+            let v = c + d * 45 + e * 45 * 45;
+            if v > 65535 {
+                return Err("Base45 fuera de rango".into());
+            }
+            out.push((v / 256) as u8);
+            out.push((v % 256) as u8);
+            i += 3;
+        } else if rem == 2 {
+            let c = b45_val(bytes[i])?;
+            let d = b45_val(bytes[i + 1])?;
+            let v = c + d * 45;
+            if v > 255 {
+                return Err("Base45 fuera de rango".into());
+            }
+            out.push(v as u8);
+            i += 2;
+        } else {
+            return Err("Longitud Base45 inválida".into());
+        }
+    }
+    Ok(out)
+}
+
+fn b45_val(ch: u8) -> Result<usize, String> {
+    BASE45_ALPHABET
+        .iter()
+        .position(|&b| b == ch)
+        .ok_or_else(|| "Carácter Base45 inválido".into())
 }

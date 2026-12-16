@@ -4,12 +4,15 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
@@ -52,10 +55,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.securechat.p2p.data.VerifiedContactEntity
 import kotlinx.coroutines.delay
 import uniffi.p2p_secure_chat_core.QrContactResult
@@ -100,8 +107,8 @@ fun QrExchangeScreen(
         if (!showScanner) {
             while (true) {
                 runCatching {
-                    val qrJson = core.generateEphemeralQr(homeRelays)
-                    qrBitmap = renderQrBitmap(qrJson, 640)
+                    val qrData = core.generateEphemeralQr(homeRelays)
+                    qrBitmap = renderQrBitmap(qrData, 900)
                 }
                 for (sec in 60 downTo 1) {
                     secondsLeft = sec
@@ -151,7 +158,7 @@ fun QrExchangeScreen(
                     Image(
                         bitmap = bmp.asImageBitmap(),
                         contentDescription = "QR Efímero Ed25519",
-                        modifier = Modifier.size(280.dp)
+                        modifier = Modifier.size(340.dp)
                     )
                 }
                 LinearProgressIndicator(
@@ -251,7 +258,13 @@ private fun CameraQrScannerView(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scanner = remember { BarcodeScanning.getClient() }
+    val scanner = remember {
+        BarcodeScanning.getClient(
+            BarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                .build()
+        )
+    }
     val executor = remember { Executors.newSingleThreadExecutor() }
 
     androidx.compose.runtime.DisposableEffect(Unit) {
@@ -273,7 +286,16 @@ private fun CameraQrScannerView(
                     val preview = androidx.camera.core.Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(1280, 720),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                            )
+                        )
+                        .build()
                     val analysis = ImageAnalysis.Builder()
+                        .setResolutionSelector(resolutionSelector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                     analysis.setAnalyzer(executor) { imageProxy ->
@@ -304,7 +326,11 @@ private fun CameraQrScannerView(
 }
 
 private fun renderQrBitmap(content: String, sizePx: Int): Bitmap {
-    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
+    val hints = mapOf(
+        EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L,
+        EncodeHintType.MARGIN to 1
+    )
+    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
     val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
     for (x in 0 until sizePx) {
         for (y in 0 until sizePx) {
