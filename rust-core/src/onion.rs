@@ -80,7 +80,7 @@ pub fn build_onion_packet(
 
     // Empaquetar payload interno: [u16 len LE][sealed_payload][random padding]
     // Reservamos espacio suficiente para hasta 3 capas AEAD + metadatos de salto
-    let max_inner = ONION_PACKET_SIZE - (route.len() * (LAYER_HEADER_SIZE + 96));
+    let max_inner = ONION_PACKET_SIZE - (route.len() * (LAYER_HEADER_SIZE + 48));
     if sealed_payload.len() + 2 > max_inner {
         return Err(OnionError::PayloadTooLarge);
     }
@@ -150,7 +150,7 @@ fn encode_layer_plaintext(
     inner_blob: &[u8],
     target_size: usize,
 ) -> Result<Vec<u8>, OnionError> {
-    let action_bytes = serde_json::to_vec(action).map_err(|_| OnionError::InvalidNode)?;
+    let action_bytes = bincode::serialize(action).map_err(|_| OnionError::InvalidNode)?;
     let header_len = 2 + action_bytes.len();
     if header_len >= target_size {
         return Err(OnionError::PayloadTooLarge);

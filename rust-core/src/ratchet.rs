@@ -9,7 +9,7 @@ use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-pub const PADDING_BLOCK_SIZE: usize = 512;
+pub const PADDING_BLOCK_SIZE: usize = 256;
 pub const MAX_SKIP: usize = 64;
 
 #[derive(Debug, Error)]
@@ -332,7 +332,7 @@ pub fn seal_sender_packet(
     shared.zeroize();
 
     let serialized = Zeroizing::new(
-        serde_json::to_vec(inner).map_err(|e| RatchetError::Serialization(e.to_string()))?,
+        bincode::serialize(inner).map_err(|e| RatchetError::Serialization(e.to_string()))?,
     );
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
@@ -375,7 +375,7 @@ pub fn unseal_sender_packet(
     key.zeroize();
 
     let plaintext = Zeroizing::new(res.map_err(|_| RatchetError::InvalidSealedSender)?);
-    serde_json::from_slice(&plaintext).map_err(|_| RatchetError::InvalidSealedSender)
+    bincode::deserialize(&plaintext).map_err(|_| RatchetError::InvalidSealedSender)
 }
 
 fn decrypt_with_key(

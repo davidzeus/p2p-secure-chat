@@ -387,7 +387,7 @@ impl SecureChatCore {
             let sealed = seal_sender_packet(&peer_x_pub, &inner)
                 .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
             let sealed_bytes =
-                serde_json::to_vec(&sealed).map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+                bincode::serialize(&sealed).map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
 
             st.vault.insert_message(
                 msg_id.clone(),
@@ -644,11 +644,15 @@ impl SecureChatCore {
 
 fn process_sealed_packet_in_state(
     st: &mut CoreState,
-    sealed_json: &str,
+    sealed_data: &str,
     ttl_secs: Option<u64>,
 ) -> Result<VolatileMessageView, CoreError> {
-    let packet: SealedSenderPacket = serde_json::from_str(sealed_json)
-        .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+    let packet: SealedSenderPacket = if let Ok(bytes) = hex::decode(sealed_data.trim()) {
+        bincode::deserialize(&bytes).map_err(|e| CoreError::Crypto { msg: e.to_string() })?
+    } else {
+        serde_json::from_str(sealed_data)
+            .map_err(|e| CoreError::Crypto { msg: e.to_string() })?
+    };
 
     let (our_x_priv, our_mlkem_dk) = {
         let id = st.identity.as_ref().ok_or(CoreError::IdentityNotLoaded)?;
