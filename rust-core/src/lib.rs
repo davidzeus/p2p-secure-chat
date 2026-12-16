@@ -100,7 +100,6 @@ pub struct RelayConfigEntry {
 struct PeerKeys {
     ed25519_pub: [u8; 32],
     x25519_pub: [u8; 32],
-    mlkem768_pub: [u8; 1184],
     home_relays: Vec<String>,
     direct_addr: Option<SocketAddr>,
 }
@@ -237,11 +236,19 @@ impl SecureChatCore {
             .verify_ephemeral_qr(&qr_json)
             .map_err(|e| CoreError::Qr { msg: e.to_string() })?;
 
-        let ratchet = FullDoubleRatchet::init_initiator(
-            id.x25519_secret(),
-            &bundle.x25519_pub,
-            &bundle.mlkem768_pub,
-        )
+        let ratchet = if let Some(ref ml_pub) = bundle.mlkem768_pub {
+            FullDoubleRatchet::init_initiator(
+                id.x25519_secret(),
+                &bundle.x25519_pub,
+                ml_pub,
+            )
+        } else {
+            FullDoubleRatchet::init_initiator_with_hash(
+                id.x25519_secret(),
+                &bundle.x25519_pub,
+                &bundle.mlkem768_hash,
+            )
+        }
         .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
 
         st.ratchets.insert(bundle.peer_id.clone(), ratchet);
@@ -250,17 +257,21 @@ impl SecureChatCore {
             PeerKeys {
                 ed25519_pub: bundle.ed25519_pub,
                 x25519_pub: bundle.x25519_pub,
-                mlkem768_pub: bundle.mlkem768_pub,
                 home_relays: bundle.home_relays.clone(),
                 direct_addr: None,
             },
         );
 
+        let mlkem_hex = bundle
+            .mlkem768_pub
+            .map(hex::encode)
+            .unwrap_or_else(|| hex::encode(bundle.mlkem768_hash));
+
         Ok(QrContactResult {
             peer_id: bundle.peer_id,
             ed25519_pub_hex: hex::encode(bundle.ed25519_pub),
             x25519_pub_hex: hex::encode(bundle.x25519_pub),
-            mlkem768_pub_hex: hex::encode(bundle.mlkem768_pub),
+            mlkem768_pub_hex: mlkem_hex,
             home_relays: bundle.home_relays,
             safety_code_6: bundle.safety_code_6,
         })
@@ -278,13 +289,17 @@ impl SecureChatCore {
     ) -> Result<(), CoreError> {
         let ed = decode_hex_arr::<32>(&ed25519_pub_hex)?;
         let xp = decode_hex_arr::<32>(&x25519_pub_hex)?;
-        let ml = decode_hex_arr::<1184>(&mlkem768_pub_hex)?;
 
         let mut st = self.state.lock().unwrap();
         let id = st.identity.as_ref().ok_or(CoreError::IdentityNotLoaded)?;
         let ratchet = if let Some(rj) = ratchet_json {
             FullDoubleRatchet::from_json(&rj).map_err(|e| CoreError::Crypto { msg: e.to_string() })?
+        } else if mlkem768_pub_hex.len() == 64 {
+            let hash = decode_hex_arr::<32>(&mlkem768_pub_hex)?;
+            FullDoubleRatchet::init_initiator_with_hash(id.x25519_secret(), &xp, &hash)
+                .map_err(|e| CoreError::Crypto { msg: e.to_string() })?
         } else {
+            let ml = decode_hex_arr::<1184>(&mlkem768_pub_hex)?;
             FullDoubleRatchet::init_initiator(id.x25519_secret(), &xp, &ml)
                 .map_err(|e| CoreError::Crypto { msg: e.to_string() })?
         };
@@ -294,7 +309,6 @@ impl SecureChatCore {
             PeerKeys {
                 ed25519_pub: ed,
                 x25519_pub: xp,
-                mlkem768_pub: ml,
                 home_relays,
                 direct_addr: None,
             },

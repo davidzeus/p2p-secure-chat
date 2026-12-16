@@ -60,7 +60,8 @@ pub struct VerifiedContactBundle {
     pub peer_id: String,
     pub ed25519_pub: [u8; 32],
     pub x25519_pub: [u8; 32],
-    pub mlkem768_pub: [u8; 1184],
+    pub mlkem768_pub: Option<[u8; 1184]>,
+    pub mlkem768_hash: [u8; 32],
     pub home_relays: Vec<String>,
     pub safety_code_6: String,
 }
@@ -179,17 +180,20 @@ impl MasterIdentity {
         signing_key.sign(message).to_bytes()
     }
 
-    /// Genera un QR efímero compacto (SC1:Base45, modo Alfanumérico QR) firmado con Ed25519 válido por 60s.
+    /// Genera un QR efímero ultra-compacto (SC2:Base45, ~215 bytes -> QR ~57x57) firmado con Ed25519 válido por 60s.
+    /// Incluye el compromiso BLAKE3 de la clave ML-KEM-768 para máxima legibilidad en cualquier cámara.
     pub fn generate_ephemeral_qr(&self, home_relays: Vec<String>) -> Result<String, IdentityError> {
         let timestamp_sec = current_unix_secs();
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
 
-        let mut body = Vec::with_capacity(1400);
-        body.push(1u8); // version 1
+        let mlkem_hash = *blake3::hash(&self.mlkem_ek).as_bytes();
+
+        let mut body = Vec::with_capacity(256);
+        body.push(2u8); // version 2 (compacto con mlkem_hash)
         body.extend_from_slice(&self.ed25519_pub);
         body.extend_from_slice(&self.x25519_pub);
-        body.extend_from_slice(&self.mlkem_ek);
+        body.extend_from_slice(&mlkem_hash);
         body.extend_from_slice(&timestamp_sec.to_be_bytes());
         body.extend_from_slice(&nonce);
 
@@ -205,17 +209,95 @@ impl MasterIdentity {
         let sig = self.sign_bytes(&body);
         body.extend_from_slice(&sig);
 
-        Ok(format!("SC1:{}", base45_encode(&body)))
+        Ok(format!("SC2:{}", base45_encode(&body)))
     }
 
-    /// Verifica un QR efímero escaneado (formato compacto SC1:Base45 o JSON legado):
+    /// Verifica un QR efímero escaneado (SC2:Base45 ultra-compacto, SC1:Base45 o JSON legado):
     /// rechaza >60s o firma Ed25519 inválida.
     pub fn verify_ephemeral_qr(&self, qr_data: &str) -> Result<VerifiedContactBundle, IdentityError> {
         let trimmed = qr_data.trim();
+        if let Some(b45) = trimmed.strip_prefix("SC2:") {
+            return self.verify_compact_v2_qr(b45);
+        }
         if let Some(b45) = trimmed.strip_prefix("SC1:") {
             return self.verify_compact_qr(b45);
         }
         self.verify_json_qr(trimmed)
+    }
+
+    fn verify_compact_v2_qr(&self, b45: &str) -> Result<VerifiedContactBundle, IdentityError> {
+        let raw = base45_decode(b45).map_err(IdentityError::InvalidQrPayload)?;
+        // Mínimo: 1 + 32 + 32 + 32 + 8 + 16 + 1 + 64 = 186 bytes
+        if raw.len() < 186 {
+            return Err(IdentityError::InvalidQrPayload("QR SC2 truncado".into()));
+        }
+        let sig_offset = raw.len() - 64;
+        let signed_body = &raw[..sig_offset];
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes.copy_from_slice(&raw[sig_offset..]);
+
+        if signed_body[0] != 2u8 {
+            return Err(IdentityError::InvalidQrPayload("Versión QR SC2 inválida".into()));
+        }
+        let mut idx = 1;
+        let mut ed_pub_bytes = [0u8; 32];
+        ed_pub_bytes.copy_from_slice(&signed_body[idx..idx + 32]);
+        idx += 32;
+
+        let mut x_pub_bytes = [0u8; 32];
+        x_pub_bytes.copy_from_slice(&signed_body[idx..idx + 32]);
+        idx += 32;
+
+        let mut mlkem_hash = [0u8; 32];
+        mlkem_hash.copy_from_slice(&signed_body[idx..idx + 32]);
+        idx += 32;
+
+        let timestamp_sec = u64::from_be_bytes(signed_body[idx..idx + 8].try_into().unwrap());
+        idx += 8;
+        idx += 16; // nonce
+
+        let relay_count = signed_body[idx] as usize;
+        idx += 1;
+        let mut home_relays = Vec::with_capacity(relay_count);
+        for _ in 0..relay_count {
+            if idx + 2 > signed_body.len() {
+                return Err(IdentityError::InvalidQrPayload("Lista de relés corrupta".into()));
+            }
+            let rlen = u16::from_be_bytes([signed_body[idx], signed_body[idx + 1]]) as usize;
+            idx += 2;
+            if idx + rlen > signed_body.len() {
+                return Err(IdentityError::InvalidQrPayload("URL de relé truncada".into()));
+            }
+            let url = String::from_utf8(signed_body[idx..idx + rlen].to_vec())
+                .map_err(|_| IdentityError::InvalidQrPayload("URL UTF-8 inválida".into()))?;
+            idx += rlen;
+            home_relays.push(url);
+        }
+
+        let now = current_unix_secs();
+        if now.abs_diff(timestamp_sec) > QR_MAX_AGE_SECS {
+            return Err(IdentityError::QrExpired);
+        }
+
+        let verifying_key = VerifyingKey::from_bytes(&ed_pub_bytes)
+            .map_err(|e| IdentityError::InvalidPublicKey(e.to_string()))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify_strict(signed_body, &signature)
+            .map_err(|_| IdentityError::InvalidSignature)?;
+
+        let peer_id = compute_peer_id(&ed_pub_bytes, &x_pub_bytes);
+        let safety_code_6 = compute_safety_code_6(&self.ed25519_pub, &ed_pub_bytes);
+
+        Ok(VerifiedContactBundle {
+            peer_id,
+            ed25519_pub: ed_pub_bytes,
+            x25519_pub: x_pub_bytes,
+            mlkem768_pub: None,
+            mlkem768_hash: mlkem_hash,
+            home_relays,
+            safety_code_6,
+        })
     }
 
     fn verify_compact_qr(&self, b45: &str) -> Result<VerifiedContactBundle, IdentityError> {
@@ -289,11 +371,13 @@ impl MasterIdentity {
         let peer_id = compute_peer_id(&ed_pub_bytes, &x_pub_bytes);
         let safety_code_6 = compute_safety_code_6(&self.ed25519_pub, &ed_pub_bytes);
 
+        let mlkem_hash = *blake3::hash(&mlkem_pub_bytes).as_bytes();
         Ok(VerifiedContactBundle {
             peer_id,
             ed25519_pub: ed_pub_bytes,
             x25519_pub: x_pub_bytes,
-            mlkem768_pub: mlkem_pub_bytes,
+            mlkem768_pub: Some(mlkem_pub_bytes),
+            mlkem768_hash: mlkem_hash,
             home_relays,
             safety_code_6,
         })
@@ -340,11 +424,13 @@ impl MasterIdentity {
         let peer_id = compute_peer_id(&ed_pub_bytes, &x_pub_bytes);
         let safety_code_6 = compute_safety_code_6(&self.ed25519_pub, &ed_pub_bytes);
 
+        let mlkem_hash = *blake3::hash(&mlkem_pub_bytes).as_bytes();
         Ok(VerifiedContactBundle {
             peer_id,
             ed25519_pub: ed_pub_bytes,
             x25519_pub: x_pub_bytes,
-            mlkem768_pub: mlkem_pub_bytes,
+            mlkem768_pub: Some(mlkem_pub_bytes),
+            mlkem768_hash: mlkem_hash,
             home_relays: payload.home_relays,
             safety_code_6,
         })

@@ -123,6 +123,36 @@ impl FullDoubleRatchet {
         })
     }
 
+    /// Inicializa sesión desde QR compacto (SC2) usando X25519 + compromiso BLAKE3 de ML-KEM-768.
+    pub fn init_initiator_with_hash(
+        our_x25519_priv: &[u8; 32],
+        peer_x25519_pub: &[u8; 32],
+        peer_mlkem_hash: &[u8; 32],
+    ) -> Result<Self, RatchetError> {
+        let x_our = X25519StaticSecret::from(*our_x25519_priv);
+        let x_peer = X25519PublicKey::from(*peer_x25519_pub);
+        let x_ss = x_our.diffie_hellman(&x_peer);
+
+        let initial_rk = combine_hybrid_secret(x_ss.as_bytes(), peer_mlkem_hash);
+        let (dh_s_priv, dh_s_pub) = generate_x25519_pair();
+        let dh_out = dh_compute(&dh_s_priv, peer_x25519_pub);
+        let (root_key, ck_s) = kdf_rk(&initial_rk, &dh_out);
+
+        Ok(Self {
+            root_key,
+            dh_s_priv,
+            dh_s_pub,
+            dh_r_pub: Some(*peer_x25519_pub),
+            ck_s: Some(ck_s),
+            ck_r: None,
+            ns: 0,
+            nr: 0,
+            pn: 0,
+            pending_mlkem_ct: None,
+            skipped_keys: Vec::with_capacity(MAX_SKIP),
+        })
+    }
+
     /// Inicializa sesión como receptor (Bob) al recibir el primer mensaje con `mlkem_ct`.
     pub fn init_responder(
         our_x25519_priv: &[u8; 32],
