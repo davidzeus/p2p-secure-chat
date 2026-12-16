@@ -237,6 +237,9 @@ class MainActivity : FragmentActivity() {
         core.setAvailableRelays(
             loadedRelays.map { RelayConfigEntry(it.url, it.x25519PubHex) }
         )
+        loadedRelays.firstOrNull { it.isHomeDefault }?.let { home ->
+            core.startRelayListener(home.url)
+        }
 
         val hideIp = opened.getSetting("always_hide_ip", "false").toBoolean()
         alwaysHideIp = hideIp

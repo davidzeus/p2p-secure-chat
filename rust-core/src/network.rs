@@ -1,6 +1,6 @@
 use crate::identity::MasterIdentity;
 use crate::onion::{build_onion_packet, OnionRelayNode};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -272,4 +272,26 @@ pub async fn probe_relay_online(relay_url: &str) -> bool {
     };
     let _ = ws.close(None).await;
     true
+}
+
+/// Conecta y escucha mensajes entrantes desde un relé WebSocket autenticado con Ed25519.
+pub async fn listen_relay_loop(
+    relay_url: String,
+    auth: RelayAuthEnvelope,
+    on_text_frame: impl Fn(String) + Send + Sync + 'static,
+) {
+    loop {
+        if let Ok(Ok((ws_stream, _))) = timeout(Duration::from_secs(6), connect_async(&relay_url)).await {
+            let (mut write, mut read) = ws_stream.split();
+            if let Ok(auth_json) = serde_json::to_string(&WireControlMessage::Auth(auth.clone())) {
+                let _ = write.send(Message::Text(auth_json.into())).await;
+            }
+            while let Some(Ok(msg)) = read.next().await {
+                if let Message::Text(txt) = msg {
+                    on_text_frame(txt.to_string());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
 }

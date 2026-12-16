@@ -6,8 +6,8 @@ pub mod volatile_store;
 
 use crate::identity::{verify_ed25519_signature, MasterIdentity};
 use crate::network::{
-    discover_stun_reflexive_addr, probe_relay_online, send_onion_with_failover, send_p2p_noise_ik,
-    send_ws_messages, WireControlMessage,
+    build_relay_auth, discover_stun_reflexive_addr, listen_relay_loop, probe_relay_online,
+    send_onion_with_failover, send_p2p_noise_ik, send_ws_messages, WireControlMessage,
 };
 use crate::onion::OnionRelayNode;
 use crate::ratchet::{
@@ -139,16 +139,19 @@ impl CoreState {
 pub struct SecureChatCore {
     state: Arc<Mutex<CoreState>>,
     runtime: Runtime,
+    listener_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[uniffi::export]
 impl SecureChatCore {
     #[uniffi::constructor]
     pub fn new() -> Result<Self, CoreError> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let runtime = Runtime::new().map_err(|e| CoreError::Network { msg: e.to_string() })?;
         Ok(Self {
             state: Arc::new(Mutex::new(CoreState::new())),
             runtime,
+            listener_handle: Mutex::new(None),
         })
     }
 
@@ -467,80 +470,42 @@ impl SecureChatCore {
         sealed_json: String,
         ttl_secs: Option<u64>,
     ) -> Result<VolatileMessageView, CoreError> {
-        let packet: SealedSenderPacket = serde_json::from_str(&sealed_json)
-            .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
-
         let mut st = self.state.lock().unwrap();
-        let (our_x_priv, our_mlkem_dk) = {
-            let id = st.identity.as_ref().ok_or(CoreError::IdentityNotLoaded)?;
-            (*id.x25519_secret(), id.mlkem_private_key())
+        process_sealed_packet_in_state(&mut st, &sealed_json, ttl_secs)
+    }
+
+    /// Inicia la escucha en segundo plano contra el relé WebSocket autenticado con Ed25519.
+    pub fn start_relay_listener(&self, relay_url: String) {
+        self.stop_relay_listener();
+        let auth = {
+            let st = self.state.lock().unwrap();
+            let Some(id) = st.identity.as_ref() else {
+                return;
+            };
+            build_relay_auth(id)
         };
+        let state_arc = Arc::clone(&self.state);
+        let handle = self.runtime.spawn(async move {
+            listen_relay_loop(relay_url, auth, move |frame| {
+                if let Ok(wire) = serde_json::from_str::<WireControlMessage>(&frame) {
+                    if let WireControlMessage::DirectSealed { sealed_json, .. } = wire {
+                        let mut st = state_arc.lock().unwrap();
+                        let _ = process_sealed_packet_in_state(&mut st, &sealed_json, None);
+                    }
+                } else if serde_json::from_str::<SealedSenderPacket>(&frame).is_ok() {
+                    let mut st = state_arc.lock().unwrap();
+                    let _ = process_sealed_packet_in_state(&mut st, &frame, None);
+                }
+            })
+            .await;
+        });
+        *self.listener_handle.lock().unwrap() = Some(handle);
+    }
 
-        let inner = unseal_sender_packet(&our_x_priv, &packet)
-            .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
-        let sender_id = inner.sender_peer_id.clone();
-
-        let peer = st
-            .contacts
-            .get(&sender_id)
-            .ok_or_else(|| CoreError::UnknownContact {
-                peer_id: sender_id.clone(),
-            })?;
-        let peer_x_pub = peer.x25519_pub;
-
-        if let Some(mlkem_ct) = inner.ratchet_envelope.header.mlkem_ct.as_deref() {
-            let new_ratchet = FullDoubleRatchet::init_responder(
-                &our_x_priv,
-                &our_mlkem_dk,
-                &peer_x_pub,
-                mlkem_ct,
-            )
-            .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
-            st.ratchets.insert(sender_id.clone(), new_ratchet);
+    pub fn stop_relay_listener(&self) {
+        if let Some(h) = self.listener_handle.lock().unwrap().take() {
+            h.abort();
         }
-
-        let ratchet = st
-            .ratchets
-            .get_mut(&sender_id)
-            .ok_or_else(|| CoreError::UnknownContact {
-                peer_id: sender_id.clone(),
-            })?;
-
-        let plaintext = ratchet
-            .decrypt(&inner.ratchet_envelope)
-            .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
-        let text = Zeroizing::new(
-            String::from_utf8(plaintext.to_vec())
-                .map_err(|e| CoreError::Crypto { msg: e.to_string() })?,
-        );
-
-        let msg_id = format!("in_{}_{}", sender_id.chars().take(8).collect::<String>(), inner.ratchet_envelope.header.n);
-        st.vault.insert_message(
-            msg_id.clone(),
-            sender_id.clone(),
-            sender_id.clone(),
-            text.to_string(),
-            false,
-            ttl_secs,
-            None,
-        );
-
-        let list = st.vault.list_for_peer(&sender_id);
-        list.into_iter()
-            .find(|m| m.id == msg_id)
-            .map(|m| VolatileMessageView {
-                id: m.id,
-                peer_id: m.peer_id,
-                sender_peer_id: m.sender_peer_id,
-                content: m.content,
-                is_outgoing: m.is_outgoing,
-                remaining_secs: m.remaining_secs,
-                hard_remaining_secs: m.hard_remaining_secs,
-                is_paused: m.is_paused,
-            })
-            .ok_or(CoreError::Crypto {
-                msg: "Error al leer mensaje volátil".into(),
-            })
     }
 
     pub fn mark_message_visible(&self, msg_id: String) {
@@ -593,6 +558,7 @@ impl SecureChatCore {
 
     /// Limpieza total de RAM (identidad, ratchets y mensajes) al bloquear o activar Kill Switch.
     pub fn panic_zeroize_ram(&self) {
+        self.stop_relay_listener();
         let mut st = self.state.lock().unwrap();
         st.zeroize_all();
     }
@@ -674,6 +640,90 @@ impl SecureChatCore {
             });
         }
     }
+}
+
+fn process_sealed_packet_in_state(
+    st: &mut CoreState,
+    sealed_json: &str,
+    ttl_secs: Option<u64>,
+) -> Result<VolatileMessageView, CoreError> {
+    let packet: SealedSenderPacket = serde_json::from_str(sealed_json)
+        .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+
+    let (our_x_priv, our_mlkem_dk) = {
+        let id = st.identity.as_ref().ok_or(CoreError::IdentityNotLoaded)?;
+        (*id.x25519_secret(), id.mlkem_private_key())
+    };
+
+    let inner = unseal_sender_packet(&our_x_priv, &packet)
+        .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+    let sender_id = inner.sender_peer_id.clone();
+
+    let peer = st
+        .contacts
+        .get(&sender_id)
+        .ok_or_else(|| CoreError::UnknownContact {
+            peer_id: sender_id.clone(),
+        })?;
+    let peer_x_pub = peer.x25519_pub;
+
+    if let Some(mlkem_ct) = inner.ratchet_envelope.header.mlkem_ct.as_deref() {
+        let new_ratchet = FullDoubleRatchet::init_responder(
+            &our_x_priv,
+            &our_mlkem_dk,
+            &peer_x_pub,
+            mlkem_ct,
+        )
+        .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+        st.ratchets.insert(sender_id.clone(), new_ratchet);
+    }
+
+    let ratchet = st
+        .ratchets
+        .get_mut(&sender_id)
+        .ok_or_else(|| CoreError::UnknownContact {
+            peer_id: sender_id.clone(),
+        })?;
+
+    let plaintext = ratchet
+        .decrypt(&inner.ratchet_envelope)
+        .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+    let text = Zeroizing::new(
+        String::from_utf8(plaintext.to_vec())
+            .map_err(|e| CoreError::Crypto { msg: e.to_string() })?,
+    );
+
+    let msg_id = format!(
+        "in_{}_{}",
+        sender_id.chars().take(8).collect::<String>(),
+        inner.ratchet_envelope.header.n
+    );
+    st.vault.insert_message(
+        msg_id.clone(),
+        sender_id.clone(),
+        sender_id.clone(),
+        text.to_string(),
+        false,
+        ttl_secs,
+        None,
+    );
+
+    let list = st.vault.list_for_peer(&sender_id);
+    list.into_iter()
+        .find(|m| m.id == msg_id)
+        .map(|m| VolatileMessageView {
+            id: m.id,
+            peer_id: m.peer_id,
+            sender_peer_id: m.sender_peer_id,
+            content: m.content,
+            is_outgoing: m.is_outgoing,
+            remaining_secs: m.remaining_secs,
+            hard_remaining_secs: m.hard_remaining_secs,
+            is_paused: m.is_paused,
+        })
+        .ok_or(CoreError::Crypto {
+            msg: "Error al leer mensaje volátil".into(),
+        })
 }
 
 fn decode_hex_arr<const N: usize>(s: &str) -> Result<[u8; N], CoreError> {
