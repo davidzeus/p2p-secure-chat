@@ -10,8 +10,6 @@ import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.compose.setContent
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -22,12 +20,14 @@ import com.securechat.p2p.data.VerifiedContactEntity
 import com.securechat.p2p.security.DeadManWorker
 import com.securechat.p2p.security.HardwarePanicTrigger
 import com.securechat.p2p.security.StrongBoxVault
+import com.securechat.p2p.ui.AppThemeOption
 import com.securechat.p2p.ui.ChatListScreen
 import com.securechat.p2p.ui.ChatRoomScreen
 import com.securechat.p2p.ui.DecoyVaultScreen
 import com.securechat.p2p.ui.OnboardingScreen
 import com.securechat.p2p.ui.QrExchangeScreen
 import com.securechat.p2p.ui.RelaySettingsScreen
+import com.securechat.p2p.ui.SecureChatTheme
 import uniffi.p2p_secure_chat_core.RelayConfigEntry
 import uniffi.p2p_secure_chat_core.SecureChatCore
 import java.util.Arrays
@@ -52,6 +52,7 @@ class MainActivity : FragmentActivity() {
     private var relays by mutableStateOf<List<RelayNodeEntity>>(emptyList())
     private var alwaysHideIp by mutableStateOf(false)
     private var myPeerId by mutableStateOf("")
+    private var selectedTheme by mutableStateOf(AppThemeOption.STEALTH_EMERALD)
 
     private val panicTrigger = HardwarePanicTrigger {
         executeSilentPanicWipe()
@@ -82,7 +83,8 @@ class MainActivity : FragmentActivity() {
         registerCaptureAndRecordingCallbacks()
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            val activeTheme = if (currentRoute == AppRoute.Decoy) AppThemeOption.STEALTH_EMERALD else selectedTheme
+            SecureChatTheme(themeOption = activeTheme) {
                 when (val route = currentRoute) {
                     AppRoute.Decoy -> DecoyVaultScreen(
                         onHiddenGestureTriggered = { handleHiddenUnlockGesture() }
@@ -108,6 +110,11 @@ class MainActivity : FragmentActivity() {
                         myPeerId = myPeerId,
                         contacts = contacts,
                         alwaysHideIp = alwaysHideIp,
+                        currentTheme = selectedTheme,
+                        onSelectTheme = { theme ->
+                            selectedTheme = theme
+                            db?.setSetting("app_theme", theme.id)
+                        },
                         onToggleHideIp = { enabled ->
                             alwaysHideIp = enabled
                             core.setAlwaysHideIp(enabled)
@@ -227,6 +234,10 @@ class MainActivity : FragmentActivity() {
         val hideIp = opened.getSetting("always_hide_ip", "false").toBoolean()
         alwaysHideIp = hideIp
         core.setAlwaysHideIp(hideIp)
+
+        selectedTheme = AppThemeOption.fromId(
+            opened.getSetting("app_theme", AppThemeOption.STEALTH_EMERALD.id)
+        )
     }
 
     private fun lockAndBurnRam() {
