@@ -51,6 +51,7 @@ class MainActivity : FragmentActivity() {
     private var contacts by mutableStateOf<List<VerifiedContactEntity>>(emptyList())
     private var relays by mutableStateOf<List<RelayNodeEntity>>(emptyList())
     private var alwaysHideIp by mutableStateOf(false)
+    private var antiLookEnabled by mutableStateOf(true)
     private var myPeerId by mutableStateOf("")
     private var selectedTheme by mutableStateOf(AppThemeOption.STEALTH_EMERALD)
 
@@ -110,6 +111,7 @@ class MainActivity : FragmentActivity() {
                         myPeerId = myPeerId,
                         contacts = contacts,
                         alwaysHideIp = alwaysHideIp,
+                        antiLookEnabled = antiLookEnabled,
                         currentTheme = selectedTheme,
                         onSelectTheme = { theme ->
                             selectedTheme = theme
@@ -119,6 +121,10 @@ class MainActivity : FragmentActivity() {
                             alwaysHideIp = enabled
                             core.setAlwaysHideIp(enabled)
                             db?.setSetting("always_hide_ip", enabled.toString())
+                        },
+                        onToggleAntiLook = { enabled ->
+                            antiLookEnabled = enabled
+                            db?.setSetting("anti_look_enabled", enabled.toString())
                         },
                         onOpenChat = { peerId -> currentRoute = AppRoute.ChatRoom(peerId) },
                         onOpenQrExchange = { currentRoute = AppRoute.QrExchange },
@@ -132,6 +138,7 @@ class MainActivity : FragmentActivity() {
                             ChatRoomScreen(
                                 core = core,
                                 contact = contact,
+                                antiLookEnabled = antiLookEnabled,
                                 onRatchetUpdated = { peerId, newJson ->
                                     db?.updateRatchetState(peerId, newJson)
                                 },
@@ -234,6 +241,8 @@ class MainActivity : FragmentActivity() {
         val hideIp = opened.getSetting("always_hide_ip", "false").toBoolean()
         alwaysHideIp = hideIp
         core.setAlwaysHideIp(hideIp)
+
+        antiLookEnabled = opened.getSetting("anti_look_enabled", "true").toBoolean()
 
         selectedTheme = AppThemeOption.fromId(
             opened.getSetting("app_theme", AppThemeOption.STEALTH_EMERALD.id)

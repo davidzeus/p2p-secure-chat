@@ -26,6 +26,7 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -62,9 +63,11 @@ fun ChatListScreen(
     myPeerId: String,
     contacts: List<VerifiedContactEntity>,
     alwaysHideIp: Boolean,
+    antiLookEnabled: Boolean,
     currentTheme: AppThemeOption,
     onSelectTheme: (AppThemeOption) -> Unit,
     onToggleHideIp: (Boolean) -> Unit,
+    onToggleAntiLook: (Boolean) -> Unit,
     onOpenChat: (String) -> Unit,
     onOpenQrExchange: () -> Unit,
     onOpenRelaySettings: () -> Unit,
@@ -149,6 +152,37 @@ fun ChatListScreen(
                         )
                     }
                     Switch(checked = alwaysHideIp, onCheckedChange = onToggleHideIp)
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Visibility,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Antimiradas (Cámara)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = if (antiLookEnabled) "Oculta si detecta 0 o >1 rostro" else "Desactivado",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = antiLookEnabled, onCheckedChange = onToggleAntiLook)
                 }
             }
 

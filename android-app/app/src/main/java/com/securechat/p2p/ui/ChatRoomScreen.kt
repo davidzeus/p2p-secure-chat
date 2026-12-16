@@ -63,6 +63,7 @@ import uniffi.p2p_secure_chat_core.VolatileMessageView
 fun ChatRoomScreen(
     core: SecureChatCore,
     contact: VerifiedContactEntity,
+    antiLookEnabled: Boolean,
     onRatchetUpdated: (peerId: String, newRatchetJson: String) -> Unit,
     onBack: () -> Unit
 ) {
@@ -86,18 +87,22 @@ fun ChatRoomScreen(
         hasCameraPermission = granted
     }
 
-    LaunchedEffect(Unit) {
-        if (!hasCameraPermission) {
+    LaunchedEffect(antiLookEnabled) {
+        if (antiLookEnabled && !hasCameraPermission) {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+        if (!antiLookEnabled) {
+            hideForAntiLook = false
         }
     }
 
-    DisposableEffect(lifecycleOwner, hasCameraPermission) {
-        val observer = if (hasCameraPermission) {
+    DisposableEffect(lifecycleOwner, hasCameraPermission, antiLookEnabled) {
+        val observer = if (antiLookEnabled && hasCameraPermission) {
             AntiLookObserver(context) { shouldHide, _ ->
                 hideForAntiLook = shouldHide
             }.also { it.start(lifecycleOwner) }
         } else {
+            hideForAntiLook = false
             null
         }
         onDispose {
