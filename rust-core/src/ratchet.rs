@@ -123,27 +123,26 @@ impl FullDoubleRatchet {
         })
     }
 
-    /// Inicializa sesión desde QR compacto (SC2) usando X25519 + compromiso BLAKE3 de ML-KEM-768.
-    pub fn init_initiator_with_hash(
+    /// Inicializa sesión simétrica (ambos pares escanean QR): cualquiera puede enviar primero.
+    /// `shared_hybrid_salt` es `BLAKE3(min(mlkem_A, mlkem_B) || max(mlkem_A, mlkem_B))`.
+    pub fn init_symmetric(
         our_x25519_priv: &[u8; 32],
         peer_x25519_pub: &[u8; 32],
-        peer_mlkem_hash: &[u8; 32],
+        shared_hybrid_salt: &[u8; 32],
     ) -> Result<Self, RatchetError> {
         let x_our = X25519StaticSecret::from(*our_x25519_priv);
         let x_peer = X25519PublicKey::from(*peer_x25519_pub);
         let x_ss = x_our.diffie_hellman(&x_peer);
 
-        let initial_rk = combine_hybrid_secret(x_ss.as_bytes(), peer_mlkem_hash);
-        let (dh_s_priv, dh_s_pub) = generate_x25519_pair();
-        let dh_out = dh_compute(&dh_s_priv, peer_x25519_pub);
-        let (root_key, ck_s) = kdf_rk(&initial_rk, &dh_out);
+        let initial_rk = combine_hybrid_secret(x_ss.as_bytes(), shared_hybrid_salt);
+        let dh_s_pub = X25519PublicKey::from(&x_our).to_bytes();
 
         Ok(Self {
-            root_key,
-            dh_s_priv,
+            root_key: initial_rk,
+            dh_s_priv: *our_x25519_priv,
             dh_s_pub,
             dh_r_pub: Some(*peer_x25519_pub),
-            ck_s: Some(ck_s),
+            ck_s: None,
             ck_r: None,
             ns: 0,
             nr: 0,
@@ -190,8 +189,18 @@ impl FullDoubleRatchet {
         })
     }
 
-    /// Cifra un mensaje con padding constante de 512 bytes y clave única que se zeroiza al instante.
+    /// Cifra un mensaje con padding constante y clave única que se zeroiza al instante.
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<RatchetEnvelope, RatchetError> {
+        if self.ck_s.is_none() {
+            let remote_pub = self.dh_r_pub.ok_or(RatchetError::NotInitializedForSend)?;
+            let (new_priv, new_pub) = generate_x25519_pair();
+            self.dh_s_priv = new_priv;
+            self.dh_s_pub = new_pub;
+            let dh_send = dh_compute(&self.dh_s_priv, &remote_pub);
+            let (new_rk, ck_s) = kdf_rk(&self.root_key, &dh_send);
+            self.root_key = new_rk;
+            self.ck_s = Some(ck_s);
+        }
         let ck_s = self.ck_s.ok_or(RatchetError::NotInitializedForSend)?;
         let (next_ck_s, mut mk) = kdf_ck(&ck_s);
         self.ck_s = Some(next_ck_s);

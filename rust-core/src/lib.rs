@@ -251,19 +251,15 @@ impl SecureChatCore {
             .verify_ephemeral_qr(&qr_json)
             .map_err(|e| CoreError::Qr { msg: e.to_string() })?;
 
-        let ratchet = if let Some(ref ml_pub) = bundle.mlkem768_pub {
-            FullDoubleRatchet::init_initiator(
-                id.x25519_secret(),
-                &bundle.x25519_pub,
-                ml_pub,
-            )
-        } else {
-            FullDoubleRatchet::init_initiator_with_hash(
-                id.x25519_secret(),
-                &bundle.x25519_pub,
-                &bundle.mlkem768_hash,
-            )
-        }
+        let our_mlkem_hash = *blake3::hash(id.mlkem_ek()).as_bytes();
+        let peer_mlkem_hash = bundle.mlkem768_hash;
+        let shared_salt = compute_symmetric_salt(&our_mlkem_hash, &peer_mlkem_hash);
+
+        let ratchet = FullDoubleRatchet::init_symmetric(
+            id.x25519_secret(),
+            &bundle.x25519_pub,
+            &shared_salt,
+        )
         .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
 
         st.ratchets.insert(bundle.peer_id.clone(), ratchet);
@@ -309,13 +305,16 @@ impl SecureChatCore {
         let id = st.identity.as_ref().ok_or(CoreError::IdentityNotLoaded)?;
         let ratchet = if let Some(rj) = ratchet_json {
             FullDoubleRatchet::from_json(&rj).map_err(|e| CoreError::Crypto { msg: e.to_string() })?
-        } else if mlkem768_pub_hex.len() == 64 {
-            let hash = decode_hex_arr::<32>(&mlkem768_pub_hex)?;
-            FullDoubleRatchet::init_initiator_with_hash(id.x25519_secret(), &xp, &hash)
-                .map_err(|e| CoreError::Crypto { msg: e.to_string() })?
         } else {
-            let ml = decode_hex_arr::<1184>(&mlkem768_pub_hex)?;
-            FullDoubleRatchet::init_initiator(id.x25519_secret(), &xp, &ml)
+            let our_mlkem_hash = *blake3::hash(id.mlkem_ek()).as_bytes();
+            let peer_hash = if mlkem768_pub_hex.len() == 64 {
+                decode_hex_arr::<32>(&mlkem768_pub_hex)?
+            } else {
+                let ml = decode_hex_arr::<1184>(&mlkem768_pub_hex)?;
+                *blake3::hash(&ml).as_bytes()
+            };
+            let shared_salt = compute_symmetric_salt(&our_mlkem_hash, &peer_hash);
+            FullDoubleRatchet::init_symmetric(id.x25519_secret(), &xp, &shared_salt)
                 .map_err(|e| CoreError::Crypto { msg: e.to_string() })?
         };
         st.ratchets.insert(peer_id.clone(), ratchet);
@@ -790,6 +789,16 @@ fn process_sealed_bytes_in_state(
         .ok_or(CoreError::Crypto {
             msg: "Error al leer mensaje volátil".into(),
         })
+}
+
+fn compute_symmetric_salt(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let (first, second) = if a <= b { (a, b) } else { (b, a) };
+    let mut hasher = blake3::Hasher::new_derive_key("p2p-secure-chat/sym-salt/v1");
+    hasher.update(first);
+    hasher.update(second);
+    let mut out = [0u8; 32];
+    hasher.finalize_xof().fill(&mut out);
+    out
 }
 
 fn decode_hex_arr<const N: usize>(s: &str) -> Result<[u8; N], CoreError> {
