@@ -116,6 +116,9 @@ fun ChatRoomScreen(
 
     LaunchedEffect(contact.peerId) {
         while (true) {
+            core.drainDirtyRatchets().forEach { upd ->
+                onRatchetUpdated(upd.peerId, upd.ratchetJson)
+            }
             val current = core.getVolatileMessages(contact.peerId)
             current.forEach { msg ->
                 if (!hideForAntiLook) {

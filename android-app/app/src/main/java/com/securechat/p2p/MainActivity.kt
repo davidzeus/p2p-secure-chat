@@ -230,11 +230,11 @@ class MainActivity : FragmentActivity() {
         }
 
         var loadedRelays = opened.getAllRelays()
-        if (loadedRelays.isEmpty()) {
+        if (loadedRelays.none { it.url == "wss://brum.agnux.net.ar/ws" }) {
             val defaultRelay = RelayNodeEntity(
                 url = "wss://brum.agnux.net.ar/ws",
                 x25519PubHex = "f861fb3702c95c3717a69e7f5019b3066beb27efeee6c58751d037ec41e25f74",
-                isHomeDefault = true
+                isHomeDefault = loadedRelays.isEmpty()
             )
             opened.upsertRelay(defaultRelay)
             loadedRelays = opened.getAllRelays()
@@ -260,6 +260,11 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun lockAndBurnRam() {
+        runCatching {
+            core.drainDirtyRatchets().forEach { upd ->
+                db?.updateRatchetState(upd.peerId, upd.ratchetJson)
+            }
+        }
         core.burnAll()
         core.panicZeroizeRam()
         db?.close()

@@ -16,7 +16,7 @@ use crate::ratchet::{
     SealedSenderPacket,
 };
 use crate::volatile_store::VolatileVault;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -98,6 +98,12 @@ pub struct RelayConfigEntry {
     pub x25519_pub_hex: String,
 }
 
+#[derive(uniffi::Record)]
+pub struct PeerRatchetUpdate {
+    pub peer_id: String,
+    pub ratchet_json: String,
+}
+
 struct PeerKeys {
     ed25519_pub: [u8; 32],
     x25519_pub: [u8; 32],
@@ -108,6 +114,7 @@ struct PeerKeys {
 struct CoreState {
     identity: Option<MasterIdentity>,
     ratchets: HashMap<String, FullDoubleRatchet>,
+    dirty_ratchets: HashSet<String>,
     contacts: HashMap<String, PeerKeys>,
     vault: VolatileVault,
     available_relays: Vec<OnionRelayNode>,
@@ -119,6 +126,7 @@ impl CoreState {
         Self {
             identity: None,
             ratchets: HashMap::new(),
+            dirty_ratchets: HashSet::new(),
             contacts: HashMap::new(),
             vault: VolatileVault::new(),
             available_relays: Vec::new(),
@@ -131,6 +139,7 @@ impl CoreState {
         for (_, mut r) in self.ratchets.drain() {
             r.zeroize();
         }
+        self.dirty_ratchets.clear();
         self.contacts.clear();
         self.identity = None;
     }
@@ -141,6 +150,7 @@ pub struct SecureChatCore {
     state: Arc<Mutex<CoreState>>,
     runtime: Runtime,
     listener_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    outbound_ws: Mutex<Option<(String, tokio::sync::mpsc::Sender<tokio_tungstenite::tungstenite::Message>)>>,
 }
 
 #[uniffi::export]
@@ -153,6 +163,7 @@ impl SecureChatCore {
             state: Arc::new(Mutex::new(CoreState::new())),
             runtime,
             listener_handle: Mutex::new(None),
+            outbound_ws: Mutex::new(None),
         })
     }
 
@@ -436,6 +447,7 @@ impl SecureChatCore {
         };
 
         let msg_id_for_net = msg_id.clone();
+        let active_ws = self.outbound_ws.lock().unwrap().clone();
         let transport = self.runtime.block_on(async move {
             // Nivel 1: P2P Directo Noise_IK si no está activo "Ocultar IP siempre"
             if !always_hide {
@@ -449,7 +461,7 @@ impl SecureChatCore {
                 }
             }
 
-            // Nivel 2: Enrutamiento Cebolla 1024B con degradación dinámica 1..3 saltos + failover
+            // Nivel 2: Enrutamiento Cebolla 1024B con degradación dinámica 1..3 saltos + failover + fallback CipherMessage
             let id = MasterIdentity::from_entropy(&id_clone_data)
                 .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
             let (entry_relay, hops) = send_onion_with_failover(
@@ -462,6 +474,7 @@ impl SecureChatCore {
                 &sealed_nonce,
                 &sealed_eph_hex,
                 ttl_secs.map(|t| t as i64),
+                active_ws.as_ref(),
             )
             .await
             .map_err(|e| CoreError::Network { msg: e.to_string() })?;
@@ -496,9 +509,11 @@ impl SecureChatCore {
             };
             id.entropy_bytes().to_vec()
         };
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        *self.outbound_ws.lock().unwrap() = Some((relay_url.clone(), tx));
         let state_arc = Arc::clone(&self.state);
         let handle = self.runtime.spawn(async move {
-            listen_relay_loop(relay_url, entropy, move |frame| {
+            listen_relay_loop(relay_url, entropy, rx, move |frame| {
                 if let Ok(RelayEnvelope::CipherMessage {
                     ciphertext_b64,
                     ttl_secs,
@@ -521,9 +536,28 @@ impl SecureChatCore {
     }
 
     pub fn stop_relay_listener(&self) {
+        *self.outbound_ws.lock().unwrap() = None;
         if let Some(h) = self.listener_handle.lock().unwrap().take() {
             h.abort();
         }
+    }
+
+    /// Exporta los ratchets actualizados al recibir mensajes para persistirlos en SQLCipher.
+    pub fn drain_dirty_ratchets(&self) -> Vec<PeerRatchetUpdate> {
+        let mut st = self.state.lock().unwrap();
+        let dirty_ids: Vec<String> = st.dirty_ratchets.drain().collect();
+        let mut out = Vec::with_capacity(dirty_ids.len());
+        for pid in dirty_ids {
+            if let Some(r) = st.ratchets.get(&pid) {
+                if let Ok(json) = r.to_json_zeroizing() {
+                    out.push(PeerRatchetUpdate {
+                        peer_id: pid,
+                        ratchet_json: json.to_string(),
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn mark_message_visible(&self, msg_id: String) {
@@ -719,6 +753,7 @@ fn process_sealed_bytes_in_state(
     let plaintext = ratchet
         .decrypt(&inner.ratchet_envelope)
         .map_err(|e| CoreError::Crypto { msg: e.to_string() })?;
+    st.dirty_ratchets.insert(sender_id.clone());
     let text = Zeroizing::new(
         String::from_utf8(plaintext.to_vec())
             .map_err(|e| CoreError::Crypto { msg: e.to_string() })?,

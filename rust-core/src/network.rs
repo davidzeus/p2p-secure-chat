@@ -220,6 +220,9 @@ pub async fn send_p2p_noise_ik(
 }
 
 /// Nivel 2: Envío vía Enrutamiento Cebolla 1024B con failover automático en `home_relays`.
+/// Si el payload excede 1024B (ej. mensaje largo o `mlkem_ct`), degrada automáticamente a
+/// `RelayEnvelope::CipherMessage` cifrado extremo a extremo (Sealed Sender) sobre el WebSocket TLS.
+/// Reutiliza el canal WebSocket ya autenticado si coincide la URL del relé.
 pub async fn send_onion_with_failover(
     identity: &MasterIdentity,
     available_relays: &[OnionRelayNode],
@@ -230,6 +233,7 @@ pub async fn send_onion_with_failover(
     nonce_12: &[u8; 12],
     eph_pub_hex: &str,
     ttl_secs: Option<i64>,
+    active_ws: Option<&(String, tokio::sync::mpsc::Sender<Message>)>,
 ) -> Result<(String, u8), NetworkError> {
     if recipient_home_relays.is_empty() && available_relays.is_empty() {
         return Err(NetworkError::AllRelaysFailed("Sin relés configurados".into()));
@@ -243,23 +247,45 @@ pub async fn send_onion_with_failover(
 
     let mut last_err = String::new();
     for target_exit in candidates {
-        let single_exit = vec![target_exit.clone()];
-        let built = build_onion_packet(
+        match build_onion_packet(
             available_relays,
-            &single_exit,
+            &[target_exit.clone()],
             recipient_peer_id,
             msg_id,
             sealed_bytes,
             nonce_12,
             eph_pub_hex,
             ttl_secs,
-        )
-        .map_err(|e| NetworkError::WebSocket(e.to_string()))?;
-
-        match send_ws_binary_packet(&built.entry_relay_url, identity, built.packet_bytes.to_vec()).await {
-            Ok(()) => return Ok((built.entry_relay_url, built.hop_count)),
-            Err(e) => {
-                last_err = format!("{}: {}", built.entry_relay_url, e);
+        ) {
+            Ok(built) => {
+                let msg = Message::Binary(built.packet_bytes.to_vec().into());
+                if send_via_active_or_new(&built.entry_relay_url, identity, msg, active_ws)
+                    .await
+                    .is_ok()
+                {
+                    return Ok((built.entry_relay_url, built.hop_count));
+                }
+                last_err = format!("{}: fallo envío Onion", built.entry_relay_url);
+            }
+            Err(_) => {
+                // Payload > 1024B: enviar RelayEnvelope::CipherMessage cifrado (Sealed Sender) directo al relé hogar
+                use base64::{engine::general_purpose::STANDARD as B64, Engine};
+                let env = RelayEnvelope::CipherMessage {
+                    target_peer_id: recipient_peer_id.to_string(),
+                    sender_peer_id: None,
+                    msg_id: msg_id.to_string(),
+                    ciphertext_b64: B64.encode(sealed_bytes),
+                    nonce_b64: B64.encode(nonce_12),
+                    ephemeral_pub_hex: Some(eph_pub_hex.to_string()),
+                    ttl_secs,
+                };
+                if let Ok(json) = serde_json::to_string(&env) {
+                    let msg = Message::Text(json.into());
+                    match send_via_active_or_new(&target_exit.url, identity, msg, active_ws).await {
+                        Ok(()) => return Ok((target_exit.url.clone(), 1)),
+                        Err(e) => last_err = format!("{}: {}", target_exit.url, e),
+                    }
+                }
             }
         }
     }
@@ -267,11 +293,19 @@ pub async fn send_onion_with_failover(
     Err(NetworkError::AllRelaysFailed(last_err))
 }
 
-async fn send_ws_binary_packet(
+async fn send_via_active_or_new(
     relay_url: &str,
     identity: &MasterIdentity,
-    packet_bytes: Vec<u8>,
+    msg: Message,
+    active_ws: Option<&(String, tokio::sync::mpsc::Sender<Message>)>,
 ) -> Result<(), NetworkError> {
+    if let Some((active_url, tx)) = active_ws {
+        if active_url == relay_url && !tx.is_closed() {
+            if tx.send(msg.clone()).await.is_ok() {
+                return Ok(());
+            }
+        }
+    }
     let (mut ws_stream, _) = timeout(Duration::from_secs(6), connect_async(relay_url))
         .await
         .map_err(|_| NetworkError::WebSocket(format!("Timeout conectando a {}", relay_url)))?
@@ -280,7 +314,7 @@ async fn send_ws_binary_packet(
     authenticate_ws_stream(&mut ws_stream, identity).await?;
 
     ws_stream
-        .send(Message::Binary(packet_bytes.into()))
+        .send(msg)
         .await
         .map_err(|e| NetworkError::WebSocket(e.to_string()))?;
 
@@ -321,10 +355,12 @@ pub async fn probe_relay_online(relay_url: &str) -> bool {
     true
 }
 
-/// Conecta, completa `auth_challenge` -> `auth_response` -> `auth_ok` y escucha mensajes entrantes.
+/// Conecta, completa `auth_challenge` -> `auth_response` -> `auth_ok`, escucha mensajes entrantes
+/// y reenvía frames salientes desde `outbound_rx` reutilizando la misma conexión autenticada.
 pub async fn listen_relay_loop(
     relay_url: String,
     entropy: Vec<u8>,
+    mut outbound_rx: tokio::sync::mpsc::Receiver<Message>,
     on_text_frame: impl Fn(String) + Send + Sync + 'static,
 ) {
     let Ok(identity) = MasterIdentity::from_entropy(&entropy) else {
@@ -340,6 +376,11 @@ pub async fn listen_relay_loop(
 
                 loop {
                     tokio::select! {
+                        Some(out_msg) = outbound_rx.recv() => {
+                            if write.send(out_msg).await.is_err() {
+                                break;
+                            }
+                        }
                         _ = keepalive.tick() => {
                             if write.send(Message::Ping(Vec::new().into())).await.is_err() {
                                 break;
